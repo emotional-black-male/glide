@@ -2,7 +2,6 @@
 
 use crate::{lens_cache, shape::Behind};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tiny_skia::{Color, PixmapMut};
@@ -149,7 +148,64 @@ impl Overlay {
 
     /// Keeps this window out of everything that reads the screen: us, screenshots and recordings.
     pub unsafe fn leave_out_of_captures(&self, out: bool) -> bool {
-        unsafe { SetWindowDisplayAffinity(self.hwnd, if out { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE }) != 0 }
+        let requested = if out { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
+        unsafe {
+            let mut actual = WDA_NONE;
+            SetWindowDisplayAffinity(self.hwnd, requested) != 0
+                && GetWindowDisplayAffinity(self.hwnd, &mut actual) != 0
+                && actual == requested
+        }
+    }
+}
+
+/// What the pixels actually came from, not what a later capture was asked to do.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum CaptureSource {
+    #[default]
+    Missing,
+    /// Windows' magnifier excluded our overlays.
+    Filtered,
+    /// Plain screen capture requested for the Windows menus, while our overlays are hidden.
+    Bare,
+    /// Plain screen capture with no reliable proof that our overlays were excluded.
+    Fallback,
+    /// Plain screen capture made throughout a confirmed window-display-affinity exclusion.
+    FallbackExcluded,
+}
+
+/// One coherent snapshot: the pixels, their provenance, and the redraw serial.
+#[derive(Clone, Default)]
+pub struct Capture {
+    pub shot: Arc<Behind>,
+    pub source: CaptureSource,
+    pub serial: u32,
+}
+
+impl Capture {
+    /// Returns true for any change, including provenance alone.
+    fn update(&mut self, mut shot: Behind, mut source: CaptureSource) -> bool {
+        if source == CaptureSource::Missing
+            || shot.w <= 0
+            || shot.h <= 0
+            || (shot.w as usize).checked_mul(shot.h as usize) != Some(shot.px.len())
+        {
+            shot = Behind::default();
+            source = CaptureSource::Missing;
+        }
+        let same = (shot.x, shot.y, shot.w, shot.h) == (self.shot.x, self.shot.y, self.shot.w, self.shot.h) && shot.px == self.shot.px;
+        if same && source == self.source {
+            return false;
+        }
+        if !same {
+            self.shot = Arc::new(shot);
+        }
+        self.source = source;
+        self.serial = self.serial.wrapping_add(1);
+        true
+    }
+
+    fn clear(&mut self) {
+        self.update(Behind::default(), CaptureSource::Missing);
     }
 }
 
@@ -160,17 +216,38 @@ struct Want {
     /// Copy the screen as it is, instead of looking through our windows.
     bare: bool,
     area: (i32, i32, i32, i32),
+    /// Changes when switching capture modes or changing the overlays' exclusion policy.
+    epoch: u64,
+    excluding: bool,
 }
 
 struct Shared {
     want: Mutex<Want>,
     /// A Windows event, so that the thread can wait for this and for window messages at once.
     asked: usize,
-    shot: Mutex<Arc<Behind>>,
-    /// The picture is without our own windows, although recorders can see them.
-    clean: AtomicBool,
-    /// Goes up whenever the picture is a different one.
-    serial: AtomicU32,
+    shot: Mutex<Capture>,
+}
+
+impl Shared {
+    fn wake(&self) {
+        if self.asked != 0 {
+            unsafe { SetEvent(self.asked as HANDLE) };
+        }
+    }
+
+    /// A slow read can finish after the main thread has changed modes or display affinity.
+    /// Check the request under the same lock used for those transitions, then publish atomically.
+    fn publish(&self, epoch: u64, shot: Behind, source: CaptureSource) -> Option<bool> {
+        let want = self.want.lock().unwrap();
+        if !want.on
+            || want.epoch != epoch
+            || source != CaptureSource::Missing && (source == CaptureSource::Bare) != want.bare
+            || source == CaptureSource::FallbackExcluded && !want.excluding
+        {
+            return None;
+        }
+        Some(self.shot.lock().unwrap().update(shot, source))
+    }
 }
 
 /// Reads the screen around the cursor. A read takes about 10 ms, so it runs beside the animation.
@@ -181,13 +258,7 @@ impl Eye {
     /// `ours` are the windows to look through. The last one is told when something changes under a still cursor.
     pub fn new(ours: [HWND; 4]) -> Self {
         let asked = unsafe { CreateEventW(null(), 0, 0, null()) } as usize;
-        let shared = Arc::new(Shared {
-            want: Default::default(),
-            asked,
-            shot: Default::default(),
-            clean: AtomicBool::new(false),
-            serial: AtomicU32::new(0),
-        });
+        let shared = Arc::new(Shared { want: Default::default(), asked, shot: Default::default() });
         // window handles may be used from any thread, but only numbers may travel there
         let (theirs, ours) = (shared.clone(), ours.map(|w| w as usize));
         let (ready, started) = std::sync::mpsc::channel();
@@ -204,35 +275,70 @@ impl Eye {
     }
 
     pub fn look(&self, x: i32, y: i32, w: i32, h: i32, moving: bool) {
-        self.ask(Want { on: true, moving, bare: false, area: (x, y, w, h) });
+        self.ask(false, (x, y, w, h), moving);
     }
 
     /// For when our windows are hidden: also sees Windows' own menus.
     pub fn look_bare(&self, area: (i32, i32, i32, i32), moving: bool) {
-        self.ask(Want { on: true, moving, bare: true, area });
+        self.ask(true, area, moving);
     }
 
-    fn ask(&self, want: Want) {
-        let was = std::mem::replace(&mut *self.0.want.lock().unwrap(), want);
-        if want.moving && !was.moving || !was.on {
-            unsafe { SetEvent(self.0.asked as HANDLE) };
+    fn ask(&self, bare: bool, area: (i32, i32, i32, i32), moving: bool) {
+        let mut want = self.0.want.lock().unwrap();
+        let switched = !want.on || want.bare != bare;
+        let wake = switched || moving && !want.moving;
+        if switched {
+            want.epoch = want.epoch.wrapping_add(1);
+            self.0.shot.lock().unwrap().clear();
+        }
+        *want = Want { on: true, moving, bare, area, ..*want };
+        drop(want);
+        if wake {
+            self.0.wake();
         }
     }
 
-    pub fn clean(&self) -> bool {
-        self.0.clean.load(Relaxed)
+    /// Change window-display affinity while invalidating in-flight screen reads. A fallback
+    /// started before or during this transition cannot be certified by its eventual success.
+    /// Keep the last published frame (whose provenance already describes that earlier read).
+    pub fn with_capture_affinity(&self, excluding: bool, change: impl FnOnce() -> bool) -> bool {
+        self.set_excluding(false);
+        let ok = change();
+        self.set_excluding(excluding && ok);
+        self.0.wake();
+        ok
     }
 
-    pub fn close(&self) {
-        self.0.want.lock().unwrap().on = false;
+    fn set_excluding(&self, excluding: bool) {
+        let mut want = self.0.want.lock().unwrap();
+        want.excluding = excluding;
+        want.epoch = want.epoch.wrapping_add(1);
     }
 
-    pub fn latest(&self) -> Arc<Behind> {
+    pub fn snapshot(&self) -> Capture {
         self.0.shot.lock().unwrap().clone()
     }
 
-    pub fn serial(&self) -> u32 {
-        self.0.serial.load(Relaxed)
+    pub fn close(&self) {
+        let mut want = self.0.want.lock().unwrap();
+        if want.on {
+            want.on = false;
+            want.epoch = want.epoch.wrapping_add(1);
+            self.0.shot.lock().unwrap().clear();
+            drop(want);
+            self.0.wake();
+        }
+    }
+
+    // The existing opt-in, real-screen test uses these convenience reads.
+    #[cfg(test)]
+    fn clean(&self) -> bool {
+        self.snapshot().source == CaptureSource::Filtered
+    }
+
+    #[cfg(test)]
+    fn latest(&self) -> Arc<Behind> {
+        self.snapshot().shot
     }
 }
 
@@ -349,7 +455,12 @@ unsafe fn magnifier(mut ours: [HWND; 4], side: i32) -> Option<Lens> {
 /// Pumps window messages for up to `pause` milliseconds, or until the event is set.
 unsafe fn rest(asked: HANDLE, pause: u32) {
     unsafe {
-        MsgWaitForMultipleObjects(1, &asked, 0, pause, QS_ALLINPUT);
+        if asked.is_null() {
+            // Event allocation can fail; don't busy-spin on an invalid handle or sleep forever.
+            MsgWaitForMultipleObjects(0, null(), 0, pause.min(120), QS_ALLINPUT);
+        } else {
+            MsgWaitForMultipleObjects(1, &asked, 0, pause, QS_ALLINPUT);
+        }
         let mut msg: MSG = std::mem::zeroed();
         while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
             DispatchMessageW(&msg);
@@ -360,7 +471,6 @@ unsafe fn rest(asked: HANDLE, pause: u32) {
 unsafe fn watch(s: &Shared, ours: [HWND; 4], mut lenses: Vec<Lens>) {
     unsafe {
         let mut canvas = Canvas::new();
-        let mut last = Arc::new(Behind::default());
         let mut retry = Instant::now();
         let mut trusted = false;
         loop {
@@ -370,42 +480,43 @@ unsafe fn watch(s: &Shared, ours: [HWND; 4], mut lenses: Vec<Lens>) {
                 continue;
             }
             let Some(area) = on_desktop(want.area) else {
+                if s.publish(want.epoch, Behind::default(), CaptureSource::Missing) == Some(true) && !want.moving {
+                    PostMessageW(ours[3], WM_NULL, 0, 0);
+                }
                 rest(s.asked as HANDLE, 120);
                 continue;
             };
-            let was_clean = s.clean.load(Relaxed);
-            let (shot, clean) = if want.bare {
-                (grab(&mut canvas, area), false)
+            // Do not change retry or driver trust in response to a discarded, old-epoch capture.
+            let (mut next_retry, mut next_trusted) = (retry, trusted);
+            let (shot, source) = if want.bare {
+                (grab(&mut canvas, area), CaptureSource::Bare)
             } else {
-                let clear = if Instant::now() >= retry { look_through(&mut lenses, ours, area) } else { None };
-                let clear = clear.filter(|shot| believable(shot, &mut trusted));
-                if clear.is_none() && Instant::now() >= retry {
-                    retry = Instant::now() + Duration::from_secs(3);
+                // An area too large for the magnifier is not a driver failure. Moving rapidly
+                // back to a supported area should immediately be able to use the magnifier again.
+                let eligible = lens_side(area.2, area.3).is_some_and(|side| side <= most());
+                let attempt = eligible && Instant::now() >= retry;
+                let clear = if attempt { look_through(&mut lenses, ours, area) } else { None };
+                let clear = clear.filter(|shot| believable(shot, &mut next_trusted));
+                if attempt && clear.is_none() {
+                    next_retry = Instant::now() + Duration::from_secs(3);
                 }
-                let clean = clear.is_some();
-                (clear.unwrap_or_else(|| grab(&mut canvas, area)), clean)
+                match clear {
+                    Some(shot) => (shot, CaptureSource::Filtered),
+                    None => {
+                        let source = if want.excluding { CaptureSource::FallbackExcluded } else { CaptureSource::Fallback };
+                        (grab(&mut canvas, area), source)
+                    }
+                }
             };
-            // Clear the claim before publishing an unfiltered frame; certify a filtered frame only
-            // after storing the pixels. A bare menu capture must never inherit a previous clean flag.
-            if !clean {
-                s.clean.store(false, Relaxed);
-            }
-            let same = (shot.x, shot.y, shot.w, shot.h) == (last.x, last.y, last.w, last.h) && shot.px == last.px;
-            if !same {
-                last = Arc::new(shot);
-                *s.shot.lock().unwrap() = last.clone();
-                s.serial.fetch_add(1, Relaxed);
-            }
-            if clean {
-                s.clean.store(true, Relaxed);
-            }
-            if (!same || was_clean != clean) && !want.moving {
+            let Some(changed) = s.publish(want.epoch, shot, source) else { continue };
+            (retry, trusted) = (next_retry, next_trusted);
+            if changed && !want.moving {
                 PostMessageW(ours[3], WM_NULL, 0, 0); // pixels or capture state changed under a still cursor
             }
             // at rest, look now and then, and more often while something moves behind the glass
             let pause = if want.moving {
                 4
-            } else if same {
+            } else if !changed {
                 120
             } else {
                 33
@@ -438,13 +549,20 @@ fn believable(shot: &Behind, trusted: &mut bool) -> bool {
     *trusted
 }
 
+fn lens_side(w: i32, h: i32) -> Option<i32> {
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    (w.max(h).checked_add(255)? / 256).checked_mul(256)
+}
+
 /// Always reads a block as large as the lens and cuts the wanted piece out of it: Windows crashes when
 /// a magnifier is resized while it works, so keep a bounded cache of fixed-size controls.
 unsafe fn look_through(lenses: &mut Vec<Lens>, mut ours: [HWND; 4], (x, y, w, h): (i32, i32, i32, i32)) -> Option<Behind> {
     let m = |i| unsafe { GetSystemMetrics(i) };
     let (left, top, wide, tall) = (m(SM_XVIRTUALSCREEN), m(SM_YVIRTUALSCREEN), m(SM_CXVIRTUALSCREEN), m(SM_CYVIRTUALSCREEN));
     unsafe {
-        let side = (w.max(h) + 255) / 256 * 256;
+        let side = lens_side(w, h)?;
         // the app asks for no more than this, so it is only a guard
         if side > most() {
             return None;
@@ -476,6 +594,9 @@ unsafe fn grab(canvas: &mut Canvas, (x, y, w, h): (i32, i32, i32, i32)) -> Behin
             return Behind::default();
         }
         let screen = GetDC(null_mut());
+        if screen.is_null() {
+            return Behind::default();
+        }
         let ok = BitBlt(canvas.dc, 0, 0, w, h, screen, x, y, SRCCOPY) != 0;
         ReleaseDC(null_mut(), screen);
         GdiFlush();
@@ -557,6 +678,99 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(eye.clean());
+    }
+
+    fn synthetic_eye() -> Eye {
+        Eye(Arc::new(Shared { want: Default::default(), asked: 0, shot: Default::default() }))
+    }
+
+    fn sample() -> Behind {
+        Behind { x: 5, y: 6, w: 1, h: 1, px: vec![0x123456] }
+    }
+
+    #[test]
+    fn snapshot_updates_pixels_and_provenance_together() {
+        let e = synthetic_eye();
+        e.look(5, 6, 10, 10, false);
+        let epoch = e.0.want.lock().unwrap().epoch;
+        assert_eq!(e.0.publish(epoch, sample(), CaptureSource::Filtered), Some(true));
+        let first = e.snapshot();
+        assert_eq!(first.source, CaptureSource::Filtered);
+        assert_eq!(first.shot.px, vec![0x123456]);
+        // A different provenance with identical pixels still changes the redraw serial.
+        assert_eq!(e.0.publish(epoch, sample(), CaptureSource::Fallback), Some(true));
+        let second = e.snapshot();
+        assert_eq!(second.source, CaptureSource::Fallback);
+        assert_eq!(second.serial, first.serial.wrapping_add(1));
+        assert!(Arc::ptr_eq(&first.shot, &second.shot));
+        assert_eq!(first.source, CaptureSource::Filtered, "an older snapshot remains coherent");
+        assert_eq!(e.0.publish(epoch, sample(), CaptureSource::Fallback), Some(false));
+        assert_eq!(e.0.publish(epoch, Behind::default(), CaptureSource::Filtered), Some(true));
+        let failed = e.snapshot();
+        assert_eq!(failed.source, CaptureSource::Missing);
+        assert!(failed.shot.px.is_empty());
+    }
+
+    #[test]
+    fn switching_mode_or_closing_rejects_in_flight_frames() {
+        let e = synthetic_eye();
+        e.look(5, 6, 10, 10, false);
+        let desktop = e.0.want.lock().unwrap().epoch;
+        e.0.publish(desktop, sample(), CaptureSource::Filtered);
+        e.look_bare((5, 6, 10, 10), false);
+        let menu = e.0.want.lock().unwrap().epoch;
+        assert_ne!(desktop, menu);
+        assert_eq!(e.snapshot().source, CaptureSource::Missing);
+        assert_eq!(e.0.publish(desktop, sample(), CaptureSource::Filtered), None);
+        assert_eq!(e.0.publish(menu, sample(), CaptureSource::Filtered), None, "a bare request cannot publish a desktop frame");
+        assert_eq!(e.0.publish(menu, sample(), CaptureSource::Bare), Some(true));
+        assert_eq!(e.snapshot().source, CaptureSource::Bare);
+        e.close();
+        assert_eq!(e.snapshot().source, CaptureSource::Missing);
+        assert_eq!(e.0.publish(menu, sample(), CaptureSource::Bare), None);
+        e.look(15, 16, 10, 10, false);
+        let new = e.0.want.lock().unwrap().epoch;
+        e.look(20, 30, 20, 20, true);
+        assert_eq!(e.0.want.lock().unwrap().epoch, new, "motion should not starve every in-flight read");
+        assert_eq!(e.0.publish(menu, sample(), CaptureSource::Bare), None);
+        assert_eq!(e.0.publish(new, sample(), CaptureSource::Fallback), Some(true));
+    }
+
+    #[test]
+    fn affinity_changes_do_not_certify_old_or_in_flight_fallbacks() {
+        let e = synthetic_eye();
+        e.look(5, 6, 10, 10, false);
+        let before = e.0.want.lock().unwrap().epoch;
+        let mut during = before;
+        assert!(e.with_capture_affinity(true, || {
+            during = e.0.want.lock().unwrap().epoch;
+            assert!(!e.0.want.lock().unwrap().excluding);
+            assert_eq!(e.0.publish(before, sample(), CaptureSource::Fallback), None);
+            assert_eq!(e.0.publish(during, sample(), CaptureSource::Fallback), Some(true));
+            true
+        }));
+        let after = e.0.want.lock().unwrap().epoch;
+        assert!(e.0.want.lock().unwrap().excluding);
+        assert_eq!(e.snapshot().source, CaptureSource::Fallback, "success never relabels an old frame");
+        assert_eq!(e.0.publish(during, sample(), CaptureSource::Fallback), None);
+        assert_eq!(e.0.publish(after, sample(), CaptureSource::FallbackExcluded), Some(true));
+        assert_eq!(e.snapshot().source, CaptureSource::FallbackExcluded);
+        assert!(!e.with_capture_affinity(true, || false));
+        let failed = e.0.want.lock().unwrap().epoch;
+        assert!(!e.0.want.lock().unwrap().excluding);
+        assert_eq!(e.0.publish(after, sample(), CaptureSource::FallbackExcluded), None);
+        assert_eq!(e.0.publish(failed, sample(), CaptureSource::FallbackExcluded), None, "a failed WDA exclusion is not safe");
+        assert_eq!(e.0.publish(failed, sample(), CaptureSource::Fallback), Some(true));
+        assert_eq!(e.snapshot().source, CaptureSource::Fallback);
+    }
+
+    #[test]
+    fn unsupported_lens_request_is_recognized_without_arithmetic_overflow() {
+        assert_eq!(lens_side(100, 100), Some(256));
+        assert_eq!(lens_side(256, 256), Some(256));
+        assert_eq!(lens_side(256, 257), Some(512));
+        assert_eq!(lens_side(256, 0), None);
+        assert_eq!(lens_side(i32::MAX, 256), None);
     }
 
     #[test]

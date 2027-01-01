@@ -120,6 +120,13 @@ impl Kept {
             *self = Kept { was: shape, ..Kept::default() };
             return shape;
         }
+        // A hidden cursor can only be retained while we can distinguish keyboard
+        // input from mouse activity. Give up on an unreadable snapshot or silent
+        // movement instead of keeping a stale cursor until a raw mouse event arrives.
+        if !hands.readable || hands.deaf {
+            *self = Self::default();
+            return None;
+        }
         if let Some(was) = self.was.take()
             && hands.keys()
             && hands.tick.wrapping_sub(hands.input) < 400
@@ -392,10 +399,21 @@ fn differs(px: &[u32; 1024], picture: &[&[u8]]) -> usize {
 
 /// Which of our shapes a browser's cursor stands for.
 fn foreign(px: &[u32; 1024]) -> Option<usize> {
-    let best = FOREIGN.iter().map(|f| (differs(px, f.1), f.0)).min()?;
+    // These templates are neutral, drawn over mid grey. A coloured custom cursor
+    // may otherwise match in the green channel alone, so leave it to the app.
+    if px.iter().any(|p| {
+        let (r, g, b) = (p >> 16 & 255, p >> 8 & 255, p & 255);
+        r.max(g).max(b) - r.min(g).min(b) > 32
+    }) {
+        return None;
+    }
+    let mut matches = FOREIGN.map(|(shape, picture)| (differs(px, picture), shape));
+    matches.sort_unstable();
+    let best = matches[0];
     // ponytail: strict, so that nothing else is taken for one of these. At 300% scaling Windows blurs them too
     // much and the normal cursor stays; compare at the full size if someone misses them there.
-    (best.0 <= if best.1 >= OPEN { 44 } else { 24 }).then_some(best.1)
+    // Two equally plausible shapes are not enough evidence to replace the cursor.
+    (best.0 < matches[1].0 && best.0 <= if best.1 >= OPEN { 44 } else { 24 }).then_some(best.1)
 }
 
 /// Looks at a cursor that is not one of Windows' own.
@@ -445,6 +463,48 @@ mod tests {
     #[test]
     fn null_foreign_cursor_has_no_shape() {
         assert_eq!(stranger(null_mut()), None);
+    }
+
+    fn reference_pixels(picture: &[&[u8]]) -> [u32; 1024] {
+        let mut px = [0x808080; 1024];
+        for (y, row) in picture.iter().enumerate() {
+            for (x, pixel) in row.iter().enumerate() {
+                px[y * 32 + x] = match pixel {
+                    b'#' => 0,
+                    b'o' => 0xFFFFFF,
+                    _ => 0x808080,
+                };
+            }
+        }
+        px
+    }
+
+    #[test]
+    fn only_a_unique_neutral_foreign_shape_is_recognised() {
+        for (shape, picture) in FOREIGN {
+            assert_eq!(foreign(&reference_pixels(picture)), Some(shape));
+        }
+        let mut ambiguous = reference_pixels(&MAGNIFIER_IN);
+        for (y, (inside, outside)) in MAGNIFIER_IN.iter().zip(MAGNIFIER_OUT).enumerate() {
+            for (x, (a, b)) in inside.iter().zip(outside).enumerate() {
+                if a != b {
+                    ambiguous[y * 32 + x] = 0x808080;
+                }
+            }
+        }
+        assert_eq!(differs(&ambiguous, &MAGNIFIER_IN), differs(&ambiguous, &MAGNIFIER_OUT));
+        assert!(differs(&ambiguous, &MAGNIFIER_IN) <= 24);
+        assert_eq!(foreign(&ambiguous), None);
+
+        let mut coloured = reference_pixels(&MAGNIFIER_IN);
+        for pixel in &mut coloured {
+            if *pixel == 0 {
+                *pixel = 0xB00000; // still black in the green channel
+            }
+        }
+        assert_eq!(differs(&coloured, &MAGNIFIER_IN), 0);
+        assert_eq!(foreign(&coloured), None);
+        assert_eq!(foreign(&[0x808080; 1024]), None);
     }
 
     /// Checks against a real browser, at the sizes Windows scales cursors to. Run by hand:
@@ -581,6 +641,23 @@ mod tests {
         assert_eq!(k.step(None, true, &h(9950, 9950), 9.4), None); // and it stays hidden
         assert_eq!(k.step(Some(1), false, &h(9990, 9990), 9.5), Some(1));
         assert_eq!(k.step(None, true, &h(9999, 9995), 9.6), None); // hidden while the mouse is in use
+    }
+
+    #[test]
+    fn hidden_cursor_is_forgotten_when_input_is_unreliable() {
+        let h = |input, mouse| Hands { input, mouse, tick: input + 20, readable: true, deaf: false };
+        for failed in [Hands { readable: false, ..h(9200, 8000) }, Hands { deaf: true, ..h(9200, 8000) }] {
+            let mut k = Kept::default();
+            assert_eq!(k.step(Some(2), false, &h(9000, 8000), 1.0), Some(2));
+            assert_eq!(k.step(None, true, &h(9100, 8000), 1.1), Some(2));
+            // The raw mouse timestamp has not changed, but its movement or input
+            // source is no longer reliable. Do not display or resurrect an old shape.
+            assert_eq!(k.step(None, true, &failed, 1.2), None);
+            assert_eq!(k.step(None, true, &h(9300, 8000), 1.3), None);
+
+            assert_eq!(k.step(Some(1), false, &h(9400, 8000), 1.4), Some(1));
+            assert_eq!(k.step(None, true, &h(9500, 8000), 1.5), Some(1));
+        }
     }
 
     #[test]
