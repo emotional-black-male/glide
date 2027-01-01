@@ -185,25 +185,41 @@ pub struct News {
 
 impl News {
     pub fn new() -> Self {
-        News { clipboard: unsafe { GetClipboardSequenceNumber() }, ..News::default() }
+        News::default()
     }
 
     pub fn parts(&mut self, now: f64) -> Vec<Part> {
-        // only the counter that goes up on every copy; what was copied is never read
-        let clipboard = unsafe { GetClipboardSequenceNumber() };
-        if clipboard != self.clipboard {
-            (self.clipboard, self.copied_until) = (clipboard, now + 1.5);
-        }
-        let language = language();
-        if language != self.language && !language.is_empty() {
-            if !self.language.is_empty() {
-                self.language_until = now + 1.6;
+        // Disabled badges do not query personal activity. The copy counter never contains clipboard text.
+        if settings::is(settings::COPIED) {
+            let clipboard = unsafe { GetClipboardSequenceNumber() };
+            if self.clipboard != 0 && clipboard != self.clipboard {
+                self.copied_until = now + 1.5;
             }
-            self.language = language;
+            self.clipboard = clipboard;
+        } else {
+            self.clipboard = 0;
+            self.copied_until = 0.0;
         }
-        let shortcut = [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN].into_iter().any(down);
-        let typing = self.typing.step(&Hands::now(), shortcut, now);
-        let caps = unsafe { GetKeyState(VK_CAPITAL as i32) } & 1 != 0;
+        if settings::is(settings::LANG) {
+            let language = language();
+            if language != self.language && !language.is_empty() {
+                if !self.language.is_empty() {
+                    self.language_until = now + 1.6;
+                }
+                self.language = language;
+            }
+        } else {
+            self.language.clear();
+            self.language_until = 0.0;
+        }
+        let typing = if settings::is(settings::TYPING) {
+            let shortcut = [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN].into_iter().any(down);
+            self.typing.step(&Hands::now(), shortcut, now)
+        } else {
+            self.typing = Typing::default();
+            false
+        };
+        let caps = settings::is(settings::CAPS) && unsafe { GetKeyState(VK_CAPITAL as i32) } & 1 != 0;
         // 0 off, 1 only when muted, 2 always while something uses it
         let mic = match mic::state() {
             mic::MUTED if settings::is(settings::MIC) => Some(true),

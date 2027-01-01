@@ -4,7 +4,6 @@
 
 #[allow(dead_code)] // the cursor uses the rest
 mod settings;
-mod update;
 
 use settings::{KEYS, get, is};
 use std::borrow::Cow;
@@ -26,11 +25,10 @@ use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::w;
 use wry::http::Response;
-use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder};
+use wry::{NewWindowResponse, PermissionResponse, WebContext, WebView, WebViewBuilder};
 
 const RELOAD: u32 = WM_APP + 2;
 const FOCUS: u32 = WM_APP + 3;
-const NEWER: u32 = WM_APP + 4;
 const RUN: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 /// Window size at 100% scaling: the panel plus room for its shadow and its bounce.
 const ROOM: (f32, f32) = (404.0, 480.0);
@@ -82,7 +80,7 @@ fn state() -> String {
     for (i, key) in KEYS.iter().enumerate() {
         out += &format!(",\"{}\":{}", key.0, get(i));
     }
-    out + &format!(",\"dark\":{},\"version\":\"{}\"}}", dark() as u8, update::VERSION)
+    out + &format!(",\"dark\":{},\"version\":\"{}\"}}", dark() as u8, env!("CARGO_PKG_VERSION"))
 }
 
 /// Commands from the page: "set name value", "focus seconds", "startup 0 or 1".
@@ -141,29 +139,57 @@ fn place(window: &Window) -> Vec<u8> {
 
 /// A piece of the screen as a BMP file in memory.
 unsafe fn photograph(x: i32, y: i32, w: i32, h: i32) -> Vec<u8> {
+    // Never expose a failed, partially initialized or implausibly large capture.
+    if !(1..=4096).contains(&w) || !(1..=4096).contains(&h) {
+        return vec![];
+    }
     unsafe {
         let mut info: BITMAPINFO = std::mem::zeroed();
-        info.bmiHeader = BITMAPINFOHEADER { biSize: 40, biWidth: w, biHeight: h, biPlanes: 1, biBitCount: 32, ..std::mem::zeroed() };
+        info.bmiHeader = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: h,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..std::mem::zeroed()
+        };
         let mut bits = null_mut();
         let bitmap = CreateDIBSection(null_mut(), &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
         if bitmap.is_null() {
             return vec![];
         }
-        let (screen, dc) = (GetDC(null_mut()), CreateCompatibleDC(null_mut()));
-        let old = SelectObject(dc, bitmap);
-        BitBlt(dc, 0, 0, w, h, screen, x, y, SRCCOPY);
-        GdiFlush();
-        let size = (w * h * 4) as usize;
-        let mut file = Vec::with_capacity(54 + size);
-        file.extend(b"BM");
-        for v in [54 + size as u32, 0, 54, 40, w as u32, h as u32, 1 | 32 << 16, 0, size as u32, 0, 0, 0, 0] {
-            file.extend(v.to_le_bytes());
+        if bits.is_null() {
+            DeleteObject(bitmap);
+            return vec![];
         }
-        file.extend(std::slice::from_raw_parts(bits as *const u8, size));
-        file[54..].as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[3] = 255);
-        SelectObject(dc, old);
-        DeleteObject(bitmap);
+        let screen = GetDC(null_mut());
+        if screen.is_null() {
+            DeleteObject(bitmap);
+            return vec![];
+        }
+        let dc = CreateCompatibleDC(screen);
+        if dc.is_null() {
+            ReleaseDC(null_mut(), screen);
+            DeleteObject(bitmap);
+            return vec![];
+        }
+        let old = SelectObject(dc, bitmap);
+        let mut file = Vec::new();
+        if !old.is_null() && old as isize != -1 {
+            if BitBlt(dc, 0, 0, w, h, screen, x, y, SRCCOPY) != 0 && GdiFlush() != 0 {
+                let size = w as usize * h as usize * 4;
+                file.reserve(54 + size);
+                file.extend(b"BM");
+                for v in [54 + size as u32, 0, 54, 40, w as u32, h as u32, 1 | 32 << 16, 0, size as u32, 0, 0, 0, 0] {
+                    file.extend(v.to_le_bytes());
+                }
+                file.extend(std::slice::from_raw_parts(bits as *const u8, size));
+                file[54..].as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[3] = 255);
+            }
+            SelectObject(dc, old);
+        }
         DeleteDC(dc);
+        DeleteObject(bitmap);
         ReleaseDC(null_mut(), screen);
         file
     }
@@ -208,9 +234,44 @@ fn ground() -> (u8, u8, u8, u8) {
 type Mail = EventLoopProxy<String>;
 type Picture = Arc<Mutex<Vec<u8>>>;
 
+// WebView2 maps glide://localhost to http://glide.localhost; all other origins
+// and all non-document paths are untrusted for the privileged IPC bridge.
+fn trusted_origin(uri: &wry::http::Uri) -> bool {
+    matches!(
+        (uri.scheme_str(), uri.authority().map(|a| a.as_str())),
+        (Some("glide"), Some("localhost")) | (Some("http"), Some("glide.localhost"))
+    )
+}
+
+fn trusted_page(url: &str) -> bool {
+    url.parse::<wry::http::Uri>().is_ok_and(|uri| trusted_origin(&uri) && matches!(uri.path(), "/" | "/window") && uri.query().is_none())
+}
+
+fn permitted_command(command: &str) -> bool {
+    if command.len() > 80 || !command.is_ascii() {
+        return false;
+    }
+    let words: Vec<_> = command.split(' ').collect();
+    match words.as_slice() {
+        ["ready" | "open" | "window" | "close" | "quit"] => true,
+        ["win", "ready" | "min" | "max" | "close" | "drag"] => true,
+        ["win", "size", "n" | "s" | "e" | "w" | "ne" | "nw" | "se" | "sw"] => true,
+        ["set", key, value] => *key != "updates" && KEYS.iter().any(|k| k.0 == *key) && value.parse::<u32>().is_ok(),
+        ["focus", value] => value.parse::<u32>().is_ok_and(|n| n <= 180 * 60),
+        ["startup", "0" | "1"] => true,
+        _ => false,
+    }
+}
+
+// Only embedded assets can be loaded. No remote scripts, frames, uploads, or forms.
+const CONTENT_POLICY: &str = "default-src 'none'; script-src 'sha256-RVZTa1sFiXLO6gFKWVmBJ+iAgaKJjI9cjMGfIcy8NeI='; style-src 'unsafe-inline'; img-src 'self'; font-src 'self'; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
 fn page(window: &Window, big: bool, context: &mut WebContext, mail: Mail, picture: Picture) -> wry::Result<WebView> {
     let builder = WebViewBuilder::new_with_web_context(context)
         .with_custom_protocol("glide".into(), move |_, request| {
+            if !trusted_origin(request.uri()) || request.method() != wry::http::Method::GET {
+                return Response::builder().status(403).body(Cow::Borrowed(&[][..])).unwrap_or_default();
+            }
             let path = request.uri().path();
             let (kind, body) = match file(path) {
                 // the right colours from the first moment on
@@ -219,14 +280,29 @@ fn page(window: &Window, big: bool, context: &mut WebContext, mail: Mail, pictur
                     (kind, Cow::Owned(html.into_bytes()))
                 }
                 Some((kind, bytes)) => (kind, Cow::Borrowed(bytes)),
-                None if path == "/behind" => ("image/bmp", Cow::Owned(picture.lock().unwrap().clone())),
+                None if path == "/behind" && !big => ("image/bmp", Cow::Owned(picture.lock().unwrap().clone())),
                 None => return Response::builder().status(404).body(Cow::Borrowed(&[][..])).unwrap_or_default(),
             };
-            Response::builder().header("Content-Type", kind).header("Cache-Control", "no-store").body(body).unwrap_or_default()
+            Response::builder()
+                .header("Content-Type", kind)
+                .header("Cache-Control", "no-store")
+                .header("Content-Security-Policy", CONTENT_POLICY)
+                .header("Cross-Origin-Resource-Policy", "same-origin")
+                .header("X-Content-Type-Options", "nosniff")
+                .header("Referrer-Policy", "no-referrer")
+                .body(body)
+                .unwrap_or_default()
         })
-        .with_ipc_handler(move |request| _ = mail.send_event(request.into_body()))
-        // the page never leaves home and opens nothing
-        .with_navigation_handler(|url| url.starts_with("http://glide.") || url.starts_with("glide:"))
+        .with_ipc_handler(move |request| {
+            if trusted_page(&request.uri().to_string()) && permitted_command(request.body()) {
+                _ = mail.send_event(request.into_body());
+            }
+        })
+        .with_navigation_handler(|url| trusted_page(&url))
+        .with_permission_handler(|_| PermissionResponse::Deny)
+        .with_download_started_handler(|_, _| false)
+        .with_devtools(false)
+        .with_incognito(true)
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
         .with_hotkeys_zoom(false);
     if big {
@@ -321,10 +397,8 @@ fn no_webview() {
 
 fn main() {
     let flag = std::env::args().nth(1);
+    // Older shortcuts may still pass this flag; never check for or run an upstream update.
     if flag.as_deref() == Some("--check") {
-        if update::check().is_some() {
-            tell(NEWER, 0);
-        }
         return;
     }
     // "--window" opens the app window, nothing opens the panel by the clock
@@ -423,33 +497,14 @@ fn main() {
                     }
                 }
                 "close" => close = true,
-                "check" | "update" => {
-                    let (updater, install) = (mail.clone(), command == "update");
-                    std::thread::spawn(move || {
-                        // when an update starts, its installer closes this window
-                        let news = if install {
-                            update::install().is_none().then(|| "failed".to_string())
-                        } else {
-                            update::check().map(|n| n.version)
-                        };
-                        if let Some(news) = news {
-                            _ = updater.send_event(format!("news {news}"));
-                        }
-                    });
-                }
+                "check" | "update" => {} // offline fork
                 "quit" => {
                     tell(WM_CLOSE, 0);
                     *flow = ControlFlow::Exit;
                     return;
                 }
                 command => {
-                    if let Some(news) = command.strip_prefix("news ") {
-                        // a version number or "failed", nothing that could end the string
-                        let news: String = news.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '.').collect();
-                        for (view, _) in small.iter().chain(&big) {
-                            _ = view.evaluate_script(&format!("news('{news}')"));
-                        }
-                    } else if let Some(what) = command.strip_prefix("win ") {
+                    if let Some(what) = command.strip_prefix("win ") {
                         big.iter().for_each(|b| handle(&b.1, what));
                         changed = Instant::now();
                     } else {
@@ -504,4 +559,51 @@ fn main() {
         };
         *flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(nap));
     });
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+    #[test]
+    fn only_local_documents_can_send_ipc() {
+        for good in ["glide://localhost/", "http://glide.localhost/window"] {
+            assert!(trusted_page(good), "{good}");
+        }
+        for bad in [
+            "https://example.org/",
+            "http://glide.example.org/",
+            "http://glide.localhost.evil.invalid/",
+            "http://glide.localhost:82/",
+            "glide://someone/window",
+            "http://glide.localhost@evil.invalid/",
+            "http://glide.localhost/behind",
+            "http://glide.localhost/window?x=1",
+            "file:///C:/file",
+        ] {
+            assert!(!trusted_page(bad), "{bad}");
+        }
+    }
+    #[test]
+    fn ipc_commands_are_bounded_and_cannot_start_updates() {
+        for good in ["ready", "win drag", "win size se", "set material 1", "set on 0", "focus 10800", "startup 0", "quit"] {
+            assert!(permitted_command(good), "{good}");
+        }
+        for bad in [
+            "update",
+            "check",
+            "news 9.9.9",
+            "set updates 1",
+            "set x 1",
+            "startup 2",
+            "focus 10801",
+            "set size 100 extra",
+            "win size bogus",
+            "",
+            "quit\n",
+            "open\0",
+        ] {
+            assert!(!permitted_command(bad), "{bad}");
+        }
+        assert!(!permitted_command(&"x".repeat(1000)));
+    }
 }

@@ -153,7 +153,7 @@ Section "Glide" Main
   WriteRegDWORD HKCU "${UNINSTALL}" "EstimatedSize" $0
 SectionEnd
 
-Section "Start with Windows" Startup
+Section /o "Start with Windows" Startup
   ; a silent update keeps whatever was chosen in the panel
   IfSilent +2
   WriteRegStr HKCU "${RUN}" "Glide" '"$INSTDIR\Glide.exe" --quiet'

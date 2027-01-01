@@ -42,11 +42,6 @@ const TRAY: u32 = WM_APP + 1;
 /// Sent by the settings window: something was saved, and start focus time for so many seconds (0 stops it).
 const RELOAD: u32 = WM_APP + 2;
 const FOCUS: u32 = WM_APP + 3;
-/// Sent by "GlidePanel --check" when there is a newer version.
-const NEWER: u32 = WM_APP + 4;
-
-/// What Windows sends when a notification is clicked (NIN_BALLOONUSERCLICK).
-const NOTE_CLICKED: u32 = WM_USER + 5;
 
 const TOGGLE: usize = 1;
 const QUIT: usize = 2;
@@ -423,7 +418,6 @@ unsafe fn run(guard: &mut Guard) {
         let (mut dragged, mut scrolled) = ((0.0, 0.0), -1.0);
         let mut seen = None;
         let mut stranger = (null_mut(), None);
-        let mut ask_at = 60.0;
         let mut was_at = (0, 0);
         let (mut keyboard, mut switches) = (null_mut(), [0; 5]);
         let (mut snip, mut kept) = (sense::Snip::default(), sense::Kept::default());
@@ -513,12 +507,6 @@ unsafe fn run(guard: &mut Guard) {
                 screen = screen_at(at);
                 for w in [&fx_window, &tag_window, &cursor, &dot_window] {
                     w.stay_on_top();
-                }
-            }
-            if now > ask_at {
-                ask_at = now + 24.0 * 3600.0;
-                if is(settings::UPDATES) {
-                    panel(&["--check"]);
                 }
             }
             let material = if is(settings::CONTRAST) { CONTRAST } else { get(settings::MATERIAL) as usize };
@@ -971,7 +959,7 @@ unsafe fn undress() -> bool {
     unsafe { SystemParametersInfoW(SPI_SETCURSORS, 0, null_mut(), 0) != 0 }
 }
 
-/// Adds or removes the icon near the clock. NIM_MODIFY is only used to announce an update.
+/// Adds or removes the icon near the clock.
 unsafe fn tray(hwnd: HWND, what: NOTIFY_ICON_MESSAGE) {
     unsafe {
         let mut n: NOTIFYICONDATAW = std::mem::zeroed();
@@ -983,15 +971,6 @@ unsafe fn tray(hwnd: HWND, what: NOTIFY_ICON_MESSAGE) {
         n.hIcon = ICON.load(Relaxed) as HICON;
         for (to, from) in n.szTip.iter_mut().zip("Glide (click for settings)".encode_utf16()) {
             *to = from;
-        }
-        if what == NIM_MODIFY {
-            n.uFlags |= NIF_INFO;
-            for (to, from) in n.szInfoTitle.iter_mut().zip("A new Glide is ready".encode_utf16()) {
-                *to = from;
-            }
-            for (to, from) in n.szInfo.iter_mut().zip("Click here, then press Update. Your settings stay.".encode_utf16()) {
-                *to = from;
-            }
         }
         Shell_NotifyIconW(what, &n);
     }
@@ -1073,14 +1052,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             RELOAD => _ = settings::load(),
             FOCUS => focus(hwnd, (wp as u64).min(180 * 60)),
-            NEWER => {
-                // once per run is enough; the panel keeps showing it
-                static TOLD: AtomicBool = AtomicBool::new(false);
-                if !TOLD.swap(true, Relaxed) {
-                    tray(hwnd, NIM_MODIFY);
-                }
-            }
-            TRAY if matches!(lp as u32, WM_LBUTTONUP | NOTE_CLICKED) => open_settings(),
+            TRAY if lp as u32 == WM_LBUTTONUP => open_settings(),
             TRAY if lp as u32 == WM_RBUTTONUP => MENU_ASKED.store(true, Relaxed),
             WM_CLOSE | WM_ENDSESSION => PostQuitMessage(0),
             _ if msg == TASKBAR_CREATED.load(Relaxed) && msg != 0 => tray(hwnd, NIM_ADD),

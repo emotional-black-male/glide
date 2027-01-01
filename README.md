@@ -71,7 +71,7 @@ One window with every option, and a small panel near the clock. Both follow Wind
 
 **You need** 64-bit Windows 10 or 11. The panel uses Microsoft Edge WebView2, which Windows 11 already has.
 
-**Updates** take one click: press **Update** in the panel. It installs over the old version and keeps your settings.
+**This fork is offline-only.** It never downloads or launches an upstream installer. Obtain a reviewed build from the fork and verify its published hashes before replacing the local binaries.
 
 ## Shortcuts
 
@@ -93,7 +93,8 @@ Nothing about you leaves your PC.
 - **Microphone:** Glide never listens to it. While an app uses it, Glide looks for that app's mute button, the way screen readers do, and reads only whether it is on. You can turn this off under Badges.
 - **Keyboard:** the typing badge only knows that keys are being pressed, not which ones. Glide never reads what you copy.
 - **Screen:** the glass looks at the screen around the cursor only to draw itself. Nothing is saved.
-- **Internet:** once a day, and when you open the panel, Glide asks GitHub if there is a newer version. Only signed updates are accepted. You can turn this off under App.
+- **Internet:** this fork has no application updater, analytics, external panel content or upload functionality. The panel uses bundled assets and denies external navigation, downloads and web permissions. Microsoft WebView2 and Windows have their own servicing/diagnostics policies; this is not an OS-wide network block.
+- **Optional badges:** microphone status, keyboard activity, caps, language, clipboard change and microphone shortcut are off by default. The glass effect processes screen pixels in memory. It does not save or transmit screenshots.
 
 ## Good to know
 
@@ -103,7 +104,7 @@ Nothing about you leaves your PC.
 
 On 31 December 2026, 3 of 70 scanners on VirusTotal flagged the 1.2.0 installer: Arctic Wolf, Bkav Pro and SecureAge. The others, including Microsoft, Kaspersky, Bitdefender and ESET, found nothing. [See the report](https://www.virustotal.com/gui/file/1d2dbd746842240bcc1b5e43895ba2411b1c33d94639b2c88dec5d18195acf9b).
 
-I believe these are false alarms. Glide is new and not code-signed, and it does things that scanners are careful about: it replaces the Windows cursors, notices mouse and key presses, looks at the screen around the cursor, and can update itself. [Privacy](#privacy) says what it does with each of them.
+I believe these are false alarms. Glide is new and not code-signed, and it does things that scanners are careful about: it replaces the Windows cursors, notices mouse and key presses, looks at the screen around the cursor, and (in upstream builds) can update itself. [Privacy](#privacy) says what it does with each of them.
 
 You do not have to take my word for it. All the code is here, and you can [build it yourself](#build-it-yourself). To check that your download is the real one, run this in PowerShell, in the folder you saved it to:
 
@@ -174,7 +175,7 @@ The installer appears in `release/`.
 | `src/sense.rs` | Browser cursors, typing, Caps Lock, language and copy signals, click sounds |
 | `src/settings.rs` | Every setting |
 | `src/panel.rs`, `ui/panel.html` | The panel near the clock and the app window |
-| `src/update.rs` | Looking for, checking and installing updates |
+| `src/panel.rs` | Local settings panel with restricted navigation, IPC and resource permissions |
 | `examples/art.rs` | Draws the cursor pictures (`cargo run --release --example art`) |
 | `examples/icon.rs` | Draws the app icon |
 | `design/readme.html` | The banner, the cards and the button on this page |

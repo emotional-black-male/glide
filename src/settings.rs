@@ -16,27 +16,27 @@ pub const KEYS: [(&str, u32, u32, u32); 30] = [
     ("clicks", 1, 0, 1),
     ("shake", 1, 0, 1),
     ("sound", 0, 0, 1),
-    ("mic", 1, 0, 2),
-    ("caps", 1, 0, 1),
-    ("lang", 1, 0, 1),
-    ("copied", 1, 0, 1),
+    ("mic", 0, 0, 2),
+    ("caps", 0, 0, 1),
+    ("lang", 0, 0, 1),
+    ("copied", 0, 0, 1),
     ("focus", 25, 1, 180),
     ("bend", 1, 0, 1),
     ("scroll", 1, 0, 1),
-    ("updates", 1, 0, 1),
+    ("updates", 0, 0, 0),
     ("share", 0, 0, 1),
     ("strength", 100, 0, 200),
     ("breathe", 1, 0, 1),
     ("video", 1, 0, 1),
     ("look", 0, 0, 2),
-    ("typing", 1, 0, 1),
+    ("typing", 0, 0, 1),
     ("contrast", 0, 0, 1),
     ("dot", 0, 0, 1),
     ("keys", 1, 0, 1),
     ("key_glide", 1, 0, 1),
     ("key_size", 1, 0, 1),
     ("key_focus", 1, 0, 1),
-    ("key_mic", 1, 0, 1),
+    ("key_mic", 0, 0, 1),
 ];
 pub const ON: usize = 0;
 pub const FEEL: usize = 1;
@@ -56,7 +56,7 @@ pub const FOCUS: usize = 13;
 /// Glass bends what is behind it.
 pub const BEND: usize = 14;
 pub const SCROLL: usize = 15;
-pub const UPDATES: usize = 16;
+// Index 16 is kept for settings-file compatibility; updates are disabled in this fork.
 /// 0: recordings of the whole screen show Glide itself. 1: recordings of one window show a still picture of it.
 pub const SHARE: usize = 17;
 /// How much glide, in percent: 0 follows the mouse exactly.

@@ -125,7 +125,7 @@ input[type=checkbox]:checked::after{transform:translateX(18px);background:var(--
   <svg viewBox="0 0 400 540" preserveAspectRatio="xMidYMid slice" aria-hidden="true"><defs><linearGradient id="r" x2=".5" y2="1"><stop stop-color="#e9eef4" stop-opacity="0"/><stop offset=".16" stop-color="#e9eef4" stop-opacity=".7"/><stop offset="1" stop-color="#9aa7b8" stop-opacity="0"/></linearGradient></defs><path fill="url(#r)" d="M212 232C330 262 420 360 372 548 366 430 300 330 172 306Z"/></svg>
   <div class="hero" id="hero"></div><p id="hint">Move in here to try your cursor</p>
  </section>
- <section class="side dim"><div class="s seg" id="tabs" data-pick="tab" role="group" aria-label="Pages"></div><div class="s new" role="status" hidden><span></span><button class="pill">Update</button></div><div class="pages" id="pages">
+ <section class="side dim"><div class="s seg" id="tabs" data-pick="tab" role="group" aria-label="Pages"></div><div class="pages" id="pages">
   <div class="page">
    <div class="s seg mats" data-pick="material" role="group" aria-label="Material"></div>
    <label class="s slide" data-slide="size"><b>Size</b><output></output><input type="range" min="50" max="300" step="5" aria-label="Size"></label>
@@ -143,7 +143,7 @@ input[type=checkbox]:checked::after{transform:translateX(18px);background:var(--
   <div class="page">
    <div class="s rows"><div class="row"><span>Look</span><div class="s seg" data-pick="look" role="group" aria-label="Look"></div></div><div class="row"><span>When I share or record<small id="shareSay"></small></span><div class="s seg" data-pick="share" role="group" aria-label="When I share or record"></div></div></div>
    <div class="s rows"><label class="row"><span>Keyboard shortcuts<small>Turn them off if another app needs the keys</small></span><input type="checkbox" data-key="keys"></label><label class="row"><span>Glide on or off<small>Ctrl + Alt + G</small></span><input type="checkbox" data-key="key_glide"></label><label class="row"><span>Bigger or smaller<small>Ctrl + Alt + Plus or Minus</small></span><input type="checkbox" data-key="key_size"></label><label class="row"><span>Focus time<small>Ctrl + Alt + F</small></span><input type="checkbox" data-key="key_focus"></label><label class="row"><span>Mute the microphone<small>Ctrl + Alt + M</small></span><input type="checkbox" data-key="key_mic"></label></div>
-   <div class="s rows"><label class="row">Start with Windows<input type="checkbox" data-key="startup"></label><label class="row"><span>Look for updates<small id="version"></small></span><input type="checkbox" data-key="updates"></label><div class="row"><span>Quit Glide<small>Your normal cursor comes back</small></span><button class="pill quiet" data-send="quit">Quit</button></div></div>
+   <div class="s rows"><label class="row">Start with Windows<input type="checkbox" data-key="startup"></label><div class="row"><span>Offline build<small id="version"></small></span><span>Manual updates</span></div><div class="row"><span>Quit Glide<small>Your normal cursor comes back</small></span><button class="pill quiet" data-send="quit">Quit</button></div></div>
   </div>
  </div></section>
  <div class="load" id="load"><div class="box"><svg viewBox="0 0 360 300" aria-hidden="true"><defs><linearGradient id="tail" x1="1" y1="1" x2="0" y2="0"><stop stop-color="#9aa7b8" stop-opacity="0"/><stop offset="1" stop-color="#cfd8e2"/></linearGradient></defs><path pathLength="1" d="M330 270C330 170 250 110 180 170S60 200 130 80"/></svg><img src="/big-glass.png" alt=""></div></div>
@@ -151,7 +151,7 @@ input[type=checkbox]:checked::after{transform:translateX(18px);background:var(--
 
 <section class="panel gone" id="panel" aria-label="Glide"><img class="behind" alt=""><div class="mid"><img class="behind" alt=""></div><div class="rim"></div><div class="in">
  <div class="bar"><h1>Glide</h1><button class="icon" data-send="window" aria-label="Open the app window"><svg viewBox="0 0 24 24"><path d="M14 5h5v5M19 5l-6 6M10 19H5v-5M5 19l6-6"/></svg></button><input type="checkbox" data-key="on" aria-label="Glide cursor"></div>
- <div class="s new" role="status" hidden><span></span><button class="pill">Update</button></div>
+
  <div class="s seg mats dim" data-pick="material" role="group" aria-label="Material"></div>
  <div class="s seg dim" data-pick="feel" role="group" aria-label="Feel"></div>
  <label class="s slide dim" data-slide="size"><b>Size</b><output></output><input type="range" min="50" max="300" step="5" aria-label="Size"></label>
@@ -164,7 +164,7 @@ const BIG=location.pathname==='/window',$=i=>document.getElementById(i);
 (BIG?$('panel'):$('win')).remove();
 const all=(q,r=document)=>[...r.querySelectorAll(q)],P=$('panel'),say=(id,t)=>{const e=$(id);if(e&&e.textContent!==t)e.textContent=t};
 const send=m=>window.ipc?.postMessage(m);
-const st={running:1,startup:0,left:0,on:1,feel:1,material:0,size:100,stretch:1,tail:1,clicks:1,shake:1,sound:0,mic:1,caps:1,lang:1,copied:1,focus:25,bend:1,scroll:1,updates:1,share:0,strength:100,breathe:1,video:1,look:0,typing:1,contrast:0,dot:0,keys:1,key_glide:1,key_size:1,key_focus:1,key_mic:1,dark:+(document.documentElement.dataset.theme==='dark'),tab:0,version:''};
+const st={running:1,startup:0,left:0,on:1,feel:1,material:0,size:100,stretch:1,tail:1,clicks:1,shake:1,sound:0,mic:0,caps:0,lang:0,copied:0,focus:25,bend:1,scroll:1,updates:0,share:0,strength:100,breathe:1,video:1,look:0,typing:0,contrast:0,dot:0,keys:1,key_glide:1,key_size:1,key_focus:1,key_mic:0,dark:+(document.documentElement.dataset.theme==='dark'),tab:0,version:''};
 const NAMES={material:['Glass','Metal','Ink','Clay'],feel:['Crisp','Smooth','Liquid'],mic:['Off','Muted','Always'],look:['Windows','Light','Dark'],share:['Screen','One window'],tab:['Cursor','Motion','Badges','App']};
 const BADGES=['mic','typing','caps','lang','copied'],used={},later={};
 let end=0;
@@ -179,10 +179,7 @@ all('[data-focus]').forEach(e=>e.onclick=()=>{used.left=performance.now();st.lef
 all('[data-step]').forEach(e=>e.onclick=()=>put('focus',Math.min(180,Math.max(5,Math.round(st.focus/5)*5+ +e.dataset.step))));
 if($('badges'))$('badges').onclick=()=>{const v=+!BADGES.some(k=>st[k]);BADGES.forEach(k=>put(k,v))};
 
-/* updates: the app sends the number of a newer version, or "failed" */
-const tell=(text,button)=>all('.new').forEach(n=>{n.hidden=false;n.querySelector('span').textContent=text;const b=n.querySelector('button');b.hidden=!button;b.textContent=button});
-all('.new button').forEach(b=>b.onclick=()=>{tell('Updating. Glide restarts by itself.','');send('update')});
-const news=v=>v==='failed'?tell('The update did not work','Try again'):tell('Glide '+v+' is ready','Update');
+
 
 const aim=()=>{end=st.left>0?performance.now()+st.left:0};
 const clock=()=>{const l=Math.max(0,Math.ceil((end-performance.now())/1000)),t=`${Math.floor(l/60)}:${String(l%60).padStart(2,'0')} left`;
@@ -200,8 +197,7 @@ const sync=()=>{document.documentElement.dataset.theme=st.dark?'dark':'light';
  clock()};
 setInterval(()=>document.hidden||clock(),500);
 /* the app sends this when something changed; a control that was just used wins over older news */
-let asked=0;
-const update=s=>{const n=performance.now();for(const k in s)if(!(n-used[k]<700))st[k]=s[k];if(!(n-used.left<700))aim();sync();if(!asked&&s.updates){asked=1;send('check')}};
+const update=s=>{const n=performance.now();for(const k in s)if(!(n-used[k]<700))st[k]=s[k];if(!(n-used.left<700))aim();sync()};
 addEventListener('contextmenu',e=>e.preventDefault());
 
 let show=()=>{},shut=show,releasePicture=show;

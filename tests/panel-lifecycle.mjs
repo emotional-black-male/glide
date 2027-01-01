@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
+import { createHash } from 'node:crypto';
 
 // Run with node tests/panel-lifecycle.mjs. Exercise the real tray-panel script
 // without opening Glide, installing hooks or capturing the desktop.
@@ -8,6 +9,9 @@ const html = readFileSync(new URL('../ui/panel.html', import.meta.url), 'utf8');
 const rust = readFileSync(new URL('../src/panel.rs', import.meta.url), 'utf8');
 const source = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 new vm.Script(source, { filename: 'panel.html' });
+const digest=createHash('sha256').update(source.replace(/\r\n?/g,'\n')).digest('base64');
+assert(rust.includes("sha256-"+digest), 'CSP only accepts exact bundled panel script');
+assert.match(rust, /connect-src 'none'/);
 assert.match(rust, /evaluate_script\(&format!\("shut\(\{count\}\)"\)\)/);
 assert.match(rust, /window\.set_visible\(false\);[\s\S]*?\*behind\.lock\(\)\.unwrap\(\) = Vec::new\(\);[\s\S]*?evaluate_script\(&format!\("releasePicture\(\{count\}\)"\)\)/);
 
