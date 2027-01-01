@@ -204,7 +204,7 @@ let asked=0;
 const update=s=>{const n=performance.now();for(const k in s)if(!(n-used[k]<700))st[k]=s[k];if(!(n-used.left<700))aim();sync();if(!asked&&s.updates){asked=1;send('check')}};
 addEventListener('contextmenu',e=>e.preventDefault());
 
-let show=()=>{},shut=show;
+let show=()=>{},shut=show,releasePicture=show;
 if(BIG){
  $('theme').onclick=()=>put('look',st.dark?1:2);
  $('hero').innerHTML=NAMES.material.map(n=>`<img src="/big-${n.toLowerCase()}.png" alt="">`).join('')+'<img src="/big-contrast.svg" alt="">';
@@ -220,8 +220,12 @@ if(BIG){
  const l=$('load');Promise.all([document.fonts.ready,...all('img').map(i=>i.decode().catch(()=>{}))]).then(()=>{sync();l.classList.add('go');setTimeout(()=>l.classList.add('done'),1500);setTimeout(()=>l.remove(),2000)});
 }else{
  /* the app photographs the desktop just before the panel opens. It is blurred once, never again while it moves */
- show=n=>Promise.all(all('.behind').map(i=>{i.src='/behind?'+n;return i.decode().catch(()=>{})})).then(()=>requestAnimationFrame(()=>P.classList.remove('gone')));
- shut=()=>P.classList.add('gone');
+ /* A slow decode must not re-open a panel already closed, or reveal an older opening over a new one. */
+ let picture=0,opening=false;
+ show=n=>{if(n<picture)return;picture=n;opening=true;return Promise.all(all('.behind').map(i=>{i.src='/behind?'+n;return i.decode().catch(()=>{})})).then(()=>requestAnimationFrame(()=>{if(opening&&picture===n)P.classList.remove('gone')}))};
+ shut=n=>{if(picture===n){opening=false;P.classList.add('gone')}};
+ /* Called after the native window is hidden, so the closing animation can still use the photograph. */
+ releasePicture=n=>{if(!opening&&picture===n)all('.behind').forEach(i=>i.removeAttribute('src'))};
  addEventListener('keydown',e=>{if(e.key==='Escape')send('close')});
  addEventListener('pointerdown',e=>{if(!e.target.closest('#panel'))send('close')});
 }

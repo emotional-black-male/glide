@@ -480,9 +480,12 @@ fn main() {
             // clicked somewhere else
             if open && (close || focused && !front) {
                 (open, changed) = (false, Instant::now());
-                _ = view.evaluate_script("shut()");
+                _ = view.evaluate_script(&format!("shut({count})"));
             } else if !open && window.is_visible() && changed.elapsed() > Duration::from_millis(230) {
                 window.set_visible(false);
+                // The idle panel is kept warm, but its previous desktop photograph need not stay in memory.
+                *behind.lock().unwrap() = Vec::new();
+                _ = view.evaluate_script(&format!("releasePicture({count})"));
             }
         }
         let small_shown = small.as_ref().is_some_and(|s| s.1.is_visible());
