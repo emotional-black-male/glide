@@ -2,6 +2,7 @@
 
 mod fx;
 mod glide;
+mod lens_cache;
 mod mic;
 mod overlay;
 mod sense;
@@ -103,8 +104,10 @@ impl MenuGlass {
         {
             let c = self.fits.filter(|f| f.0 == id).map_or(c, |f| f.1);
             let (pic, hot, c) = sketch(artist, shape, GLASS, c, dark, Some((&behind, at)));
-            unsafe { SetSystemCursor(icon(pic, Some(hot)), id) };
-            (self.drawn, self.fits) = (view, Some((id, c)));
+            let cursor = unsafe { icon(pic, Some(hot)) };
+            if !cursor.is_null() && unsafe { SetSystemCursor(cursor, id) } != 0 {
+                (self.drawn, self.fits) = (view, Some((id, c)));
+            }
         }
         unsafe {
             if !moving {
@@ -382,11 +385,13 @@ unsafe fn run() {
             let shape = shape.filter(|_| is(settings::ON) && readable && showing && place == Place::Desktop && !asked);
             // recorders draw Windows' own cursor even while it is hidden, so while we draw it wears something else
             // and so it does over Windows' own menus, where we cannot draw
-            let stand_in = place == Place::Above && is(settings::ON) && !asked;
+            let stand_in = readable && place == Place::Above && is(settings::ON) && !asked;
             // not while sharing: the menu would stay in the picture afterwards
             let menu_bend = stand_in && bend_wanted && !still;
             let costume = (still || stand_in).then(|| (material, get(settings::SIZE), scale.to_bits(), dark, menu_bend));
-            if (shape.is_some() || stand_in) && worn != Some(costume) {
+            // Windows menus need the native stand-in immediately; on the desktop we only change the
+            // system cursor after successfully painting the replacement below.
+            if stand_in && worn != Some(costume) {
                 for (_, shape, id) in known {
                     SetSystemCursor(costume.map_or_else(|| blank(), |_| picture(&mut artist, shape, material, scale, dark)), id);
                 }
@@ -395,16 +400,16 @@ unsafe fn run() {
             } else if shape.is_none()
                 && !stand_in
                 && worn.is_some()
-                && (asked || place != Place::Desktop || known.iter().any(|k| k.0 == info.hCursor))
+                && (!readable || asked || place != Place::Desktop || known.iter().any(|k| k.0 == info.hCursor))
             {
-                // off the desktop we never draw, so there the cursors go back even if this one is not a Windows one
-                undress();
-                worn = None;
+                // Off the desktop we never draw, so there the cursors go back even if this one is not a Windows one.
+                if undress() {
+                    worn = None;
+                }
             }
             let Some(shape) = shape else {
                 if hidden {
-                    MagShowSystemCursor(1);
-                    hidden = false;
+                    hidden = MagShowSystemCursor(1) == 0;
                 }
                 for w in [&mut fx_window, &mut tag_window, &mut cursor, &mut dot_window] {
                     w.hide();
@@ -507,7 +512,7 @@ unsafe fn run() {
 
             // at rest and nothing new: no redraw, just sleep until the mouse moves. The timeout
             // notices the shape changing under a still mouse.
-            let resting = cursor.visible && !moving;
+            let resting = cursor.visible && !moving && worn == Some(costume);
             if resting && breath == 0.0 && swell == 0.0 {
                 MsgWaitForMultipleObjects(0, null(), 0, 60, QS_ALLINPUT);
                 last = start.elapsed().as_secs_f64();
@@ -580,6 +585,32 @@ unsafe fn run() {
             cursor.paint(corner.0 as i32, corner.1 as i32, px, px, |p| {
                 artist.draw(p, &g, (g.x.x as f32 - corner.0, g.y.x as f32 - corner.1), &look)
             });
+            // If a layered-window update or its backing bitmap failed, never leave the mouse invisible.
+            // Give the native pointer back and retry on a later frame, rather than hiding it without a replacement.
+            if !cursor.visible {
+                if worn.is_some() && undress() {
+                    worn = None;
+                }
+                if hidden {
+                    hidden = MagShowSystemCursor(1) == 0;
+                }
+                for w in [&mut fx_window, &mut tag_window, &mut dot_window] {
+                    w.hide();
+                }
+                eye.close();
+                effects.clear();
+                waiting = None;
+                MsgWaitForMultipleObjects(0, null(), 0, 30, QS_ALLINPUT);
+                continue;
+            }
+            // Only a successfully presented replacement may blank the desktop native cursor.
+            if worn != Some(costume) {
+                for (_, shape, id) in known {
+                    SetSystemCursor(costume.map_or_else(|| blank(), |_| picture(&mut artist, shape, material, scale, dark)), id);
+                }
+                worn = Some(costume);
+                menu_glass = MenuGlass::default();
+            }
             // where a click lands, while the cursor is still on its way there
             let behind = (at.x as f64 - g.x.x).hypot(at.y as f64 - g.y.x) as f32 / scale;
             let strength = if is(settings::DOT) { fx::dot_strength(behind) } else { 0.0 };
@@ -736,8 +767,8 @@ fn sketch(artist: &mut Artist, shape: usize, material: usize, mut c: f32, dark: 
 }
 
 /// Gives Windows its own cursors back.
-unsafe fn undress() {
-    unsafe { SystemParametersInfoW(SPI_SETCURSORS, 0, null_mut(), 0) };
+unsafe fn undress() -> bool {
+    unsafe { SystemParametersInfoW(SPI_SETCURSORS, 0, null_mut(), 0) != 0 }
 }
 
 /// Adds or removes the icon near the clock. NIM_MODIFY is only used to announce an update.
