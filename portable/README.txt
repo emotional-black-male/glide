@@ -7,7 +7,7 @@ GLIDE - OFFLINE PORTABLE EDITION (Windows 10/11, 64-bit)
 
 This folder is portable; keep all files together. The private profile is created
 here after launch. Do not share the profile folder. Start-Glide.cmd checks the
-two program hashes; Stop-Glide.cmd checks its restore helper. Manifest hashes
+two program and Microsoft-signed WebView2 loader hashes; Stop-Glide.cmd checks its restore helper. Manifest hashes
 detect unintended changes, not a maliciously replaced manifest. These are
 unsigned development binaries; only use a build from a trusted source and
 verify it against an independently obtained SHA-256 hash. Never disable

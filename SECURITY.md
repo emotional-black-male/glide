@@ -37,8 +37,7 @@ equivalent account permissions or a compromised OS are outside this trust model.
 - Native-pointer fallback and watchdog remain in place. No UAC or secure desktop
   weakening. Portable launcher checks SHA-256 before launching and stop helper
   restores the configured Windows cursor scheme. No automatic launch on login.
-- The portable package does not include the upstream installer, WebView2 loader
-  DLL, the build tools, Git credentials, personal settings or local QA data.
+- The portable package includes the Microsoft-signed WebView2 loader required by the panel, but not the upstream installer, build tools, Git credentials, personal settings or local QA data.
 
 ## Limits and maintenance
 

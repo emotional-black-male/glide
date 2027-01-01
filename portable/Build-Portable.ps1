@@ -13,10 +13,14 @@ foreach($n in 'Glide.exe','GlidePanel.exe'){
 foreach($n in 'Start-Glide.cmd','Stop-Glide.cmd','NativeCursor.cs','README.txt'){
   Copy-Item -LiteralPath (Join-Path $PSScriptRoot $n) -Destination $d
 }
+$loader=Join-Path $root 'installer\WebView2Loader.dll'
+$signature=Get-AuthenticodeSignature -LiteralPath $loader
+if($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'CN=Microsoft Corporation'){throw 'WebView2 loader must be signed by Microsoft.'}
+Copy-Item -LiteralPath $loader -Destination $d
 Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination (Join-Path $d 'LICENSE.txt')
 Copy-Item -LiteralPath (Join-Path $root 'assets\Onest-OFL.txt') -Destination (Join-Path $d 'Font-LICENSE.txt')
 $files=[ordered]@{}
-foreach($n in 'Glide.exe','GlidePanel.exe','NativeCursor.cs','Start-Glide.cmd','Stop-Glide.cmd','README.txt','LICENSE.txt','Font-LICENSE.txt'){
+foreach($n in 'Glide.exe','GlidePanel.exe','WebView2Loader.dll','NativeCursor.cs','Start-Glide.cmd','Stop-Glide.cmd','README.txt','LICENSE.txt','Font-LICENSE.txt'){
   $files[$n]=(Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $d $n)).Hash
 }
 $commit=(git -C $root rev-parse HEAD).Trim()
