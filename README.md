@@ -191,3 +191,16 @@ The installer appears in `release/`.
 <sub>The font is Onest, under the SIL Open Font License.</sub>
 
 </div>
+
+## Windows installer (ARAXYS fork)
+
+For an installed version instead of a portable session, use the verified
+payload in release/Glide-Portable and build the per-user setup with
+installer/Build-ARAXYS.ps1 -MakeNsis <path-to-makensis.exe>. This produces
+release/Glide-Installer/Glide-Setup.exe with its SHA-256 and source manifest.
+Install for the current user only, with no elevation; the startup component
+starts Glide when you sign in. Disable it in the Glide panel or Windows Startup
+Apps. Uninstall Glide ARAXYS in Windows Settings > Apps > Installed apps;
+the native cursor returns and preferences are retained. Quit other Glide
+copies first. The setup is an unsigned development build: do not bypass
+Windows security warnings or settings.
