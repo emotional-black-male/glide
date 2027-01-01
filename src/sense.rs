@@ -42,6 +42,7 @@ pub struct Hands {
     input: u32,
     mouse: u32,
     tick: u32,
+    readable: bool,
     deaf: bool,
 }
 
@@ -49,22 +50,22 @@ impl Hands {
     pub fn now() -> Self {
         let mut last = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
         unsafe {
-            GetLastInputInfo(&mut last);
-            Hands { input: last.dwTime, mouse: MOUSE.load(Relaxed), tick: GetTickCount(), deaf: DEAF.load(Relaxed) }
+            let readable = GetLastInputInfo(&mut last) != 0;
+            Hands { input: last.dwTime, mouse: MOUSE.load(Relaxed), tick: GetTickCount(), readable, deaf: DEAF.load(Relaxed) }
         }
     }
 
     /// The last input did not come from the mouse. A mouse on the move is heard about a little late, hence the 50.
     // ponytail: two-finger scrolling on some touchpads may pass for typing; ask for a text caret if that bothers anyone
     fn keys(&self) -> bool {
-        !self.deaf && self.input.wrapping_sub(self.mouse) as i32 > 50
+        self.readable && !self.deaf && self.input.wrapping_sub(self.mouse) as i32 > 50
     }
 }
 
 /// Typing is a few keys in a row, not one shortcut.
 #[derive(Default)]
 struct Typing {
-    seen: u32,
+    seen: Option<u32>,
     strokes: u32,
     last: f64,
 }
@@ -74,10 +75,29 @@ impl Typing {
         if now - self.last > 1.2 {
             self.strokes = 0;
         }
-        if hands.input != self.seen {
-            self.seen = hands.input;
-            if hands.keys() && !shortcut {
-                (self.strokes, self.last) = (self.strokes + 1, now);
+        if !hands.readable {
+            self.seen = None;
+            self.strokes = 0;
+            return false;
+        }
+        // The first observation is a baseline, not evidence of a new key press.
+        let Some(seen) = self.seen.replace(hands.input) else {
+            self.strokes = 0;
+            return false;
+        };
+        // A mouse event can arrive after the input tick was first observed. Clear even
+        // when the tick itself is unchanged. Shortcuts and deaf intervals also break a run.
+        if shortcut || !hands.keys() {
+            self.strokes = 0;
+            return false;
+        }
+        if hands.input != seen {
+            // LastInputInfo is not guaranteed to increase. Do not count an older,
+            // stale or future input tick as a fresh stroke (wraparound is expected).
+            if hands.input.wrapping_sub(seen) as i32 <= 0 || hands.tick.wrapping_sub(hands.input) >= 400 {
+                self.strokes = 0;
+            } else {
+                (self.strokes, self.last) = ((self.strokes + 1).min(3), now);
             }
         }
         self.strokes >= 3
@@ -380,6 +400,9 @@ fn foreign(px: &[u32; 1024]) -> Option<usize> {
 
 /// Looks at a cursor that is not one of Windows' own.
 pub fn stranger(cursor: HCURSOR) -> Option<usize> {
+    if cursor.is_null() {
+        return None;
+    }
     unsafe {
         let mut info: BITMAPINFO = std::mem::zeroed();
         info.bmiHeader = BITMAPINFOHEADER { biSize: 40, biWidth: 32, biHeight: -32, biPlanes: 1, biBitCount: 32, ..std::mem::zeroed() };
@@ -388,13 +411,26 @@ pub fn stranger(cursor: HCURSOR) -> Option<usize> {
         if bitmap.is_null() {
             return None;
         }
+        if bits.is_null() {
+            DeleteObject(bitmap);
+            return None;
+        }
         let dc = CreateCompatibleDC(null_mut());
+        if dc.is_null() {
+            DeleteObject(bitmap);
+            return None;
+        }
         let old = SelectObject(dc, bitmap);
+        if old.is_null() {
+            DeleteDC(dc);
+            DeleteObject(bitmap);
+            return None;
+        }
         let px = &mut *(bits as *mut [u32; 1024]);
         px.fill(0x808080);
         let drawn = DrawIconEx(dc, 0, 0, cursor, 32, 32, 0, null_mut(), DI_NORMAL) != 0;
-        GdiFlush();
-        let found = if drawn { foreign(px) } else { None };
+        let flushed = GdiFlush() != 0;
+        let found = if drawn && flushed { foreign(px) } else { None };
         SelectObject(dc, old);
         DeleteObject(bitmap);
         DeleteDC(dc);
@@ -405,6 +441,11 @@ pub fn stranger(cursor: HCURSOR) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn null_foreign_cursor_has_no_shape() {
+        assert_eq!(stranger(null_mut()), None);
+    }
 
     /// Checks against a real browser, at the sizes Windows scales cursors to. Run by hand:
     /// GLIDE_BROWSER="path to chrome.dll" cargo test foreign -- --ignored --nocapture
@@ -457,15 +498,16 @@ mod tests {
 
     #[test]
     fn typing_is_told_from_shortcuts_and_the_mouse() {
-        let hands = |input, mouse| Hands { input, mouse, tick: input + 5, deaf: false };
+        let hands = |input, mouse| Hands { input, mouse, tick: input + 5, readable: true, deaf: false };
         let run = |shortcut, mouse: fn(u32) -> u32| {
             let mut t = Typing::default();
+            t.step(&hands(9000, mouse(9000)), shortcut, 0.0);
             (1..=6).map(|i| t.step(&hands(9000 + i * 150, mouse(9000 + i * 150)), shortcut, i as f64 * 0.15)).collect::<Vec<_>>()
         };
         assert_eq!(run(false, |_| 5000), [false, false, true, true, true, true]);
         assert!(!run(true, |_| 5000).contains(&true)); // Ctrl held down
         assert!(!run(false, |i| i - 8).contains(&true)); // the mouse
-        let mut t = Typing { seen: 9000, strokes: 5, last: 1.0 };
+        let mut t = Typing { seen: Some(9000), strokes: 3, last: 1.0 };
         assert!(t.step(&hands(9000, 5000), false, 2.0));
         assert!(!t.step(&hands(9000, 5000), false, 2.3)); // stopped
         // over Task Manager the mouse is silent, and moving it is not typing
@@ -474,9 +516,64 @@ mod tests {
     }
 
     #[test]
+    fn typing_requires_a_fresh_uninterrupted_run() {
+        let h = |input, mouse| Hands { input, mouse, tick: input + 5, readable: true, deaf: false };
+        let mut t = Typing::default();
+        // Startup input is not a stroke.
+        assert!(!t.step(&h(9000, 8000), false, 0.0));
+        assert!(!t.step(&h(9100, 8000), false, 0.1));
+        assert!(!t.step(&h(9200, 8000), false, 0.2));
+        assert!(t.step(&h(9300, 8000), false, 0.3));
+        // Even delayed mouse evidence for the same input tick clears the badge.
+        assert!(!t.step(&h(9300, 9300), false, 0.4));
+        assert!(!t.step(&h(9400, 9300), false, 0.5));
+        assert!(!t.step(&h(9500, 9300), false, 0.6));
+        // A mouse click interrupts the sequence; two plus one is not three in a row.
+        assert!(!t.step(&h(9600, 9600), false, 0.7));
+        assert!(!t.step(&h(9700, 9600), false, 0.8));
+        assert!(!t.step(&h(9800, 9600), false, 0.9));
+        assert!(t.step(&h(9900, 9600), false, 1.0));
+        assert!(!t.step(&h(9900, 9600), true, 1.1)); // shortcut
+        assert!(!t.step(&h(10000, 9600), false, 1.2));
+        assert!(!t.step(&h(10100, 9600), false, 1.3));
+        assert!(t.step(&h(10200, 9600), false, 1.4));
+        assert!(!t.step(&Hands { deaf: true, ..h(10200, 9600) }, false, 1.5));
+    }
+
+    #[test]
+    fn typing_rejects_failed_or_out_of_order_input_samples() {
+        let h = |input: u32, tick| Hands { input, mouse: input.wrapping_sub(1000), tick, readable: true, deaf: false };
+        let mut t = Typing::default();
+        assert!(!t.step(&h(9000, 9010), false, 0.0));
+        assert!(!t.step(&h(9100, 9110), false, 0.1));
+        assert!(!t.step(&h(9200, 9210), false, 0.2));
+        assert!(!t.step(&h(9150, 9220), false, 0.3)); // older input
+        assert!(!t.step(&h(9300, 9310), false, 0.4));
+        assert!(!t.step(&h(9400, 9900), false, 0.5)); // stale input
+        assert!(!t.step(&h(9500, 9450), false, 0.6)); // future input
+        assert!(!t.step(&Hands { readable: false, ..h(0, 9600) }, false, 0.7));
+        assert!(!t.step(&h(9600, 9610), false, 0.8)); // baseline after failure
+        assert!(!t.step(&h(9700, 9710), false, 0.9));
+        assert!(!t.step(&h(9800, 9810), false, 1.0));
+        assert!(t.step(&h(9900, 9910), false, 1.1));
+        assert!(!t.step(&Hands { readable: false, ..h(0, 10000) }, false, 1.2));
+        assert!(!t.step(&h(10000, 10010), false, 1.3));
+    }
+
+    #[test]
+    fn typing_accepts_tick_wraparound() {
+        let h = |input: u32| Hands { input, mouse: u32::MAX - 1000, tick: input.wrapping_add(5), readable: true, deaf: false };
+        let mut t = Typing::default();
+        assert!(!t.step(&h(u32::MAX - 100), false, 0.0));
+        assert!(!t.step(&h(u32::MAX - 20), false, 0.1));
+        assert!(!t.step(&h(50), false, 0.2));
+        assert!(t.step(&h(150), false, 0.3));
+    }
+
+    #[test]
     fn badges_stay_when_typing_hides_the_cursor_but_not_in_games() {
         let mut k = Kept::default();
-        let h = |input, mouse| Hands { input, mouse, tick: input + 20, deaf: false };
+        let h = |input, mouse| Hands { input, mouse, tick: input + 20, readable: true, deaf: false };
         assert_eq!(k.step(Some(2), false, &h(9000, 8000), 1.0), Some(2));
         assert_eq!(k.step(None, true, &h(9000, 8000), 1.1), Some(2)); // hidden by a key
         assert_eq!(k.step(None, true, &h(9500, 8000), 9.0), Some(2));
