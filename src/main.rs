@@ -5,6 +5,7 @@ mod glide;
 mod lens_cache;
 mod mic;
 mod overlay;
+mod safety;
 mod sense;
 #[allow(dead_code)] // the settings window uses the rest
 mod settings;
@@ -13,10 +14,10 @@ mod text;
 
 use fx::{Effects, Scene, Tag, TagInput};
 use glide::{Glide, Input, Shake, breath, feel};
-use overlay::{Eye, Overlay, dib, to_bgra};
+use overlay::{CaptureSource, Eye, Overlay, dib, to_bgra};
+use safety::Guard;
 use settings::{get, is, set};
 use shape::*;
-use std::os::windows::process::CommandExt;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
@@ -73,6 +74,8 @@ enum Place {
     /// The Start menu, snap layouts and other layers that Windows always keeps above us.
     Above,
     Game,
+    /// No dependable shell/window classification: retain the normal pointer.
+    Unknown,
 }
 
 /// Glass over Windows' own menus: a system cursor, drawn again as the mouse moves.
@@ -95,9 +98,11 @@ impl MenuGlass {
         let near = (60.0 * c) as i32;
         let around = |r: i32| (at.x - r, at.y - r, 2 * r, 2 * r);
         eye.look_bare(around(near + 100), moving); // some room for a mouse on the move
-        let serial = eye.serial();
-        let behind = eye.latest();
-        if let Some((shape, id)) = glass
+        let capture = eye.snapshot();
+        let serial = capture.serial;
+        let behind = capture.shot;
+        if capture.source == CaptureSource::Bare
+            && let Some((shape, id)) = glass
             && let view = Some((self.at, serial, id))
             && self.drawn != view
             && overlay::covers(&behind, around(near))
@@ -116,44 +121,61 @@ impl MenuGlass {
                 Sleep(8);
             }
         }
-        behind.brightness(at.x, at.y, near / 2).map_or(dark, |b| b < if dark { 140 } else { 115 })
+        if capture.source == CaptureSource::Bare {
+            behind.brightness(at.x, at.y, near / 2).map_or(dark, |b| b < if dark { 140 } else { 115 })
+        } else {
+            dark
+        }
     }
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if let [_, flag, pid] = &args[..]
-        && flag == "--guard"
-    {
-        return guard(pid.parse().unwrap_or(0));
+    if args.get(1).is_some_and(|flag| flag == "--guard") {
+        if let [_, _, pid, token] = &args[..] {
+            safety::run_guard(pid.parse().unwrap_or(0), token);
+        }
+        // Never start the desktop renderer for malformed or old guard arguments.
+        return;
     }
     let quiet = args.iter().any(|a| a == "--quiet");
     unsafe {
-        let _only_one = CreateMutexW(null(), 0, w!("Local\\GlideCursor"));
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            return panel(&["--window"]); // opened a second time: they are looking for the window
+        // The helper also holds a handle until its final native-cursor restore finishes.
+        // Avoid racing a previous instance that has exited but is still being cleaned up.
+        let mut _only_one = null_mut();
+        for _ in 0..100 {
+            let mutex = CreateMutexW(null(), 0, w!("Local\\GlideCursor"));
+            if mutex.is_null() {
+                return sorry();
+            }
+            if GetLastError() != ERROR_ALREADY_EXISTS {
+                _only_one = mutex;
+                break;
+            }
+            CloseHandle(mutex);
+            if !FindWindowW(w!("GlideCursor"), w!("Glide")).is_null() {
+                return panel(&["--window"]);
+            }
+            Sleep(50);
+        }
+        if _only_one.is_null() {
+            return sorry();
         }
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // While an administrator's program is in front, Windows can take us for hung. It then covers our windows
         // with a frozen copy ("Ghost") that is not see-through: a black box around the cursor.
         DisableProcessWindowsGhosting();
-        // Without the guard a crash could leave no cursor at all, so no guard means no Glide.
-        let guard = std::env::current_exe().and_then(|exe| {
-            let id = std::process::id().to_string();
-            std::process::Command::new(exe).args(["--guard", &id]).creation_flags(CREATE_NO_WINDOW).spawn()
-        });
-        if guard.is_err() {
-            return sorry();
-        }
+        // Do not change the cursor until the independent guard has confirmed readiness.
+        let Some(mut guard) = Guard::start() else { return sorry() };
         started();
         let first_time = !settings::load();
         set(settings::ON, 1);
         if first_time && !quiet {
             panel(&["--window"]);
         }
-        run();
-        undress();
+        run(&mut guard);
         MagShowSystemCursor(1);
+        undress();
         MagUninitialize();
     }
 }
@@ -176,23 +198,126 @@ fn panel(args: &[&str]) {
 /// Windows shows its "app starting" cursor until a new program first waits for a message, so do that once.
 unsafe fn started() {
     unsafe {
-        PostThreadMessageW(GetCurrentThreadId(), WM_NULL, 0, 0);
-        GetMessageW(&mut std::mem::zeroed(), null_mut(), 0, 0);
+        let mut msg: MSG = std::mem::zeroed();
+        PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
+        if PostThreadMessageW(GetCurrentThreadId(), WM_NULL, 0, 0) != 0 {
+            GetMessageW(&mut msg, null_mut(), 0, 0);
+        }
     }
 }
 
-/// Runs as a second process. Waits for Glide to end, however it ends, then brings the normal cursor back.
-fn guard(pid: u32) {
-    unsafe {
-        started();
-        let glide = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
-        if !glide.is_null() {
-            WaitForSingleObject(glide, INFINITE);
+type Costume = (usize, u32, u32, bool, bool);
+
+/// Track every native modification until Windows confirms restoration. A partially installed
+/// costume is never considered clean, and the guard remains armed while a change is outstanding.
+#[derive(Default)]
+struct Native {
+    worn: Option<Costume>,
+    dirty: bool,
+    hidden: bool,
+}
+
+impl Native {
+    fn changed(&self) -> bool {
+        self.worn.is_some() || self.dirty || self.hidden
+    }
+
+    fn restored(&mut self, visible: bool, scheme: bool) -> bool {
+        if visible {
+            self.hidden = false;
         }
-        MagInitialize();
-        MagShowSystemCursor(1);
-        undress();
-        MagUninitialize();
+        if scheme {
+            self.worn = None;
+            self.dirty = false;
+        }
+        !self.changed()
+    }
+
+    unsafe fn show(&mut self) -> bool {
+        if self.hidden && unsafe { MagShowSystemCursor(1) } != 0 {
+            self.hidden = false;
+        }
+        !self.hidden
+    }
+
+    unsafe fn restore(&mut self, guard: &Guard) -> bool {
+        let visible = unsafe { self.show() };
+        let scheme = self.worn.is_none() && !self.dirty || unsafe { undress() };
+        let clean = self.restored(visible, scheme);
+        if clean {
+            guard.disarm();
+        }
+        clean
+    }
+
+    /// Never put a transparent/blank image in the system cursor table. Only a requested
+    /// nonblank stand-in (Windows shell or one-window sharing) may replace the native scheme.
+    unsafe fn dress(&mut self, guard: &mut Guard, known: &[(HCURSOR, usize, u32)], artist: &mut Artist, desired: Option<Costume>) -> bool {
+        if self.dirty {
+            if !unsafe { self.restore(guard) } {
+                return false;
+            }
+        }
+        if self.worn == desired {
+            return true;
+        }
+        let Some((material, _, scale, dark, _)) = desired else {
+            if !unsafe { undress() } {
+                return false;
+            }
+            self.worn = None;
+            if !self.changed() {
+                guard.disarm();
+            }
+            return true;
+        };
+        if !guard.healthy() || !guard.arm() {
+            return false;
+        }
+        self.dirty = true;
+        for &(_, shape, id) in known {
+            if !guard.healthy() {
+                _ = unsafe { self.restore(guard) };
+                return false;
+            }
+            let replacement = unsafe { picture(artist, shape, material, f32::from_bits(scale), dark) };
+            if replacement.is_null() {
+                _ = unsafe { self.restore(guard) };
+                return false;
+            }
+            if !guard.healthy() {
+                unsafe { DestroyCursor(replacement) };
+                _ = unsafe { self.restore(guard) };
+                return false;
+            }
+            if unsafe { SetSystemCursor(replacement, id) } == 0 {
+                _ = unsafe { self.restore(guard) };
+                return false;
+            }
+            guard.pulse();
+        }
+        self.worn = desired;
+        self.dirty = false;
+        true
+    }
+
+    /// Conceal the native pointer only after a real overlay frame and a fresh readable
+    /// cursor observation. Failure is ambiguous, so leave a restoration attempt pending.
+    unsafe fn hide(&mut self, guard: &mut Guard) -> bool {
+        if !guard.healthy() {
+            return false;
+        }
+        if !self.hidden {
+            let mut current = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..unsafe { std::mem::zeroed() } };
+            if unsafe { GetCursorInfo(&mut current) } == 0 || !guard.arm() || !guard.healthy() {
+                return false;
+            }
+            self.hidden = true;
+            if unsafe { MagShowSystemCursor(0) } == 0 {
+                return false;
+            }
+        }
+        guard.healthy()
     }
 }
 
@@ -234,7 +359,7 @@ unsafe fn shortcuts(hwnd: HWND, layout: HKL) {
     TAKEN.store(taken, Relaxed);
 }
 
-unsafe fn run() {
+unsafe fn run(guard: &mut Guard) {
     unsafe {
         let instance = GetModuleHandleW(null());
         let class = w!("GlideCursor");
@@ -282,7 +407,7 @@ unsafe fn run() {
             (IDC_UPARROW, UP),
         ]
         .map(|(id, shape)| (LoadCursorW(null_mut(), id), shape, id as usize as u32));
-        let mut worn = None;
+        let mut native = Native::default();
         let mut menu_glass = MenuGlass::default();
 
         let mut g = Glide::new(0.0, 0.0);
@@ -291,8 +416,10 @@ unsafe fn run() {
         let (mut parts, mut screen) = (vec![], RECT { left: 0, top: 0, right: 0, bottom: 0 });
         let start = Instant::now();
         let (mut last, mut checked) = (0.0, -1.0);
-        let (mut place, mut calm, mut hidden, mut dark) = (Place::Desktop, false, false, false);
+        let (mut place, mut calm, mut dark) = (Place::Unknown, false, false);
+        let mut cursor_root = null_mut();
         let (mut bending, mut waiting, mut tick_until) = (None, None::<f64>, 0.0);
+        let mut affinity_retry = 0.0;
         let (mut dragged, mut scrolled) = ((0.0, 0.0), -1.0);
         let mut seen = None;
         let mut stranger = (null_mut(), None);
@@ -304,6 +431,15 @@ unsafe fn run() {
         let (mut stirred, mut swell, mut fade, mut video) = ((0.0, (0, 0)), 0.0, 1.0f64, false);
 
         loop {
+            if !guard.healthy() {
+                _ = native.restore(guard);
+                for w in [&mut fx_window, &mut tag_window, &mut cursor, &mut dot_window] {
+                    w.hide();
+                }
+                eye.close();
+                tray(hwnd, NIM_DELETE);
+                return;
+            }
             let mut msg: MSG = std::mem::zeroed();
             while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
                 if msg.message == WM_QUIT {
@@ -317,9 +453,39 @@ unsafe fn run() {
 
             let mut info = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..std::mem::zeroed() };
             let readable = GetCursorInfo(&mut info) != 0;
+            // Administrator prompts, password screens and other inaccessible desktops belong
+            // to Windows. Do not query input, capture pixels or draw a stand-in there.
+            // Related: upstream PR #23 (ayanmal1k); no secure-desktop access is attempted.
+            if !readable {
+                eye.close();
+                _ = native.restore(guard);
+                for w in [&mut fx_window, &mut tag_window, &mut cursor, &mut dot_window] {
+                    w.hide();
+                }
+                kept = sense::Kept::default();
+                parts.clear();
+                effects.clear();
+                waiting = None;
+                tick_until = 0.0;
+                seen = None;
+                bending = None;
+                cursor_root = null_mut();
+                checked = -1.0;
+                MsgWaitForMultipleObjects(0, null(), 0, 30, QS_ALLINPUT);
+                continue;
+            }
             let at = info.ptScreenPos;
-            if std::mem::replace(&mut was_at, (at.x, at.y)) != (at.x, at.y) {
+            let moved_at = std::mem::replace(&mut was_at, (at.x, at.y)) != (at.x, at.y);
+            if moved_at {
                 sense::cursor_moved();
+            }
+            // Re-evaluate the shell on window transitions, not every 100 ms. Check periodically
+            // as well because a window can change its band without the pointer moving.
+            let root = GetAncestor(WindowFromPoint(at), GA_ROOT);
+            if root != cursor_root || now - checked > 0.1 {
+                cursor_root = root;
+                let ours = [fx_window.hwnd, tag_window.hwnd, cursor.hwnd, dot_window.hwnd];
+                place = if ours.contains(&root) { Place::Unknown } else { place_of(root) };
             }
             let scale = scale_at(at);
             let end = FOCUS_END.load(Relaxed);
@@ -341,7 +507,6 @@ unsafe fn run() {
                     (keyboard, switches) = (layout, now_on);
                     shortcuts(hwnd, layout);
                 }
-                place = place_of(at);
                 calm = animations_off();
                 video = is(settings::VIDEO) && video_playing();
                 parts = news.parts(now);
@@ -359,15 +524,19 @@ unsafe fn run() {
             let material = if is(settings::CONTRAST) { CONTRAST } else { get(settings::MATERIAL) as usize };
             let bend_wanted = material == GLASS && is(settings::BEND);
             let still = is(settings::SHARE);
-            // recordings see us, screenshots do not. Nor do recordings when a picture stands in or the glass
-            // would otherwise bend itself
-            let out = snip.step(now) || still || bend_wanted && !eye.clean();
-            if bending.map(|b: (bool, bool)| b.0) != Some(out) {
-                let ok = [&fx_window, &tag_window, &cursor, &dot_window].map(|w| w.leave_out_of_captures(out));
-                bending = Some((out, ok == [true; 4]));
+            // The frame and its capture provenance are inseparable. Never bend an unfiltered
+            // frame merely because a later affinity change was successful.
+            let capture = eye.snapshot();
+            let out = snip.step(now) || still || bend_wanted && capture.source != CaptureSource::Filtered;
+            if bending.map(|b: (bool, bool)| b.0) != Some(out) || bending.is_some_and(|b| !b.1) && now >= affinity_retry {
+                let ok = eye.with_capture_affinity(out, || {
+                    [&fx_window, &tag_window, &cursor, &dot_window].map(|w| w.leave_out_of_captures(out)) == [true; 4]
+                });
+                bending = Some((out, ok));
+                affinity_retry = now + 1.0;
             }
-            // when neither way works, the glass stays clear
-            let alone = eye.clean() || out && bending.is_some_and(|b| b.1);
+            let excluded = out && bending.is_some_and(|b| b.1);
+            let alone = capture.source == CaptureSource::Filtered || excluded && capture.source == CaptureSource::FallbackExcluded;
             let bend = bend_wanted && alone;
 
             // Anything we cannot draw faithfully keeps the normal cursor: app-made cursors, hidden
@@ -382,50 +551,42 @@ unsafe fn run() {
             // hidden because of typing: stay as long as there is a badge to show
             let shape = kept.step(shape, gone, &sense::Hands::now(), now).filter(|_| !gone || !parts.is_empty());
             let showing = gone || info.flags == CURSOR_SHOWING;
-            let shape = shape.filter(|_| is(settings::ON) && readable && showing && place == Place::Desktop && !asked);
-            // recorders draw Windows' own cursor even while it is hidden, so while we draw it wears something else
-            // and so it does over Windows' own menus, where we cannot draw
-            let stand_in = readable && place == Place::Above && is(settings::ON) && !asked;
-            // not while sharing: the menu would stay in the picture afterwards
+            let shape = shape.filter(|_| is(settings::ON) && showing && place == Place::Desktop && !asked);
+            // The native cursor is never blanked. A visible static glass picture is installed only
+            // for known Windows shell cursors or one-window sharing; unfamiliar shapes stay native.
+            let stand_in = place == Place::Above
+                && is(settings::ON)
+                && !asked
+                && info.flags == CURSOR_SHOWING
+                && known.iter().any(|k| k.0 == info.hCursor);
             let menu_bend = stand_in && bend_wanted && !still;
             let costume = (still || stand_in).then(|| (material, get(settings::SIZE), scale.to_bits(), dark, menu_bend));
-            // Windows menus need the native stand-in immediately; on the desktop we only change the
-            // system cursor after successfully painting the replacement below.
-            if stand_in && worn != Some(costume) {
-                for (_, shape, id) in known {
-                    SetSystemCursor(costume.map_or_else(|| blank(), |_| picture(&mut artist, shape, material, scale, dark)), id);
-                }
-                worn = Some(costume);
-                menu_glass = MenuGlass::default();
-            } else if shape.is_none()
-                && !stand_in
-                && worn.is_some()
-                && (!readable || asked || place != Place::Desktop || known.iter().any(|k| k.0 == info.hCursor))
-            {
-                // Off the desktop we never draw, so there the cursors go back even if this one is not a Windows one.
-                if undress() {
-                    worn = None;
-                }
-            }
             let Some(shape) = shape else {
-                if hidden {
-                    hidden = MagShowSystemCursor(1) == 0;
-                }
+                // Show the native pointer before withdrawing an overlay or entering a shell menu.
+                let shown = native.show();
+                let changed = native.worn != costume;
+                let menu_ready = stand_in && shown && native.dress(guard, &known, &mut artist, costume);
                 for w in [&mut fx_window, &mut tag_window, &mut cursor, &mut dot_window] {
                     w.hide();
                 }
                 effects.clear();
                 waiting = None;
-                if stand_in {
+                if menu_ready {
+                    if changed {
+                        menu_glass = MenuGlass::default();
+                    }
+                    guard.pulse();
                     let glass = known.iter().find(|k| menu_bend && k.0 == info.hCursor).map(|k| (k.1, k.2));
                     let c = scale * get(settings::SIZE) as f32 / 100.0;
                     dark = menu_glass.step(&eye, &mut artist, glass, at, c, dark);
                     continue;
                 }
                 eye.close();
-                if asked {
-                    menu(hwnd); // blocks this loop, which is why the mouse was handed back first
+                let restored = native.restore(guard);
+                if asked && restored {
+                    menu(hwnd); // blocks this loop; the guard is disarmed only after actual restoration
                 } else {
+                    // A failed restoration leaves the guard armed and without heartbeats.
                     MsgWaitForMultipleObjects(0, null(), 0, 30, QS_ALLINPUT);
                 }
                 continue;
@@ -454,13 +615,16 @@ unsafe fn run() {
             let size = if shaking { (chosen * 3.1).min(4.0) } else { chosen };
 
             // the screen behind: for the glass to bend, and to know whether we are over something dark
-            let serial = eye.serial();
-            let behind = eye.latest();
+            let serial = capture.serial;
+            let behind = capture.shot;
             let c = scale * g.size.x as f32; // pixels per design pixel, for the cursor
             // when our own cursor is in the picture, look just beside its tip instead of under it
             let (from, side) = if alone { (0.0, 24.0) } else { (-22.0, 14.0) };
             let spot = |v: f64| (v + (from * c) as f64) as i32;
-            if let Some(b) = behind.brightness(spot(g.x.x), spot(g.y.x), (side * c) as i32 + 1) {
+            if capture.source != CaptureSource::Missing
+                && capture.source != CaptureSource::Bare
+                && let Some(b) = behind.brightness(spot(g.x.x), spot(g.y.x), (side * c) as i32 + 1)
+            {
                 dark = b < if dark { 140 } else { 115 };
             }
 
@@ -471,6 +635,8 @@ unsafe fn run() {
             let still = now - stirred.0;
             // a badge or the focus drop would float around alone, so they keep the cursor visible
             let gone = video && still > 2.5 && !tag.visible() && shape != LOADER;
+            // An intentionally faded custom arrow must not leave an invisible mouse.
+            let desired = if gone { None } else { costume };
             let breath = if is(settings::BREATHE) && !calm && !gone { breath(still) } else { 0.0 };
             if wheel != 0 {
                 scrolled = now;
@@ -506,14 +672,35 @@ unsafe fn run() {
             let area = area.map(|v| (v / 16.0).floor() as i32 * 16);
             // no larger than the magnifier can read, around the cursor
             let most = overlay::most() - 16;
-            let (x0, x1) = overlay::fit((area[0], area[2]), g.x.x as i32, most);
-            let (y0, y1) = overlay::fit((area[1], area[3]), g.y.x as i32, most);
-            eye.look(x0, y0, x1 - x0 + 16, y1 - y0 + 16, moving);
+            if most >= 16 && !gone {
+                if bend_wanted {
+                    let (x0, x1) = overlay::fit((area[0], area[2]), g.x.x as i32, most);
+                    let (y0, y1) = overlay::fit((area[1], area[3]), g.y.x as i32, most);
+                    eye.look(x0, y0, x1 - x0 + 16, y1 - y0 + 16, moving);
+                } else {
+                    // Non-refracting materials and flat glass only need local brightness, including
+                    // Metal/Clay's light/dark effect accent. Sample a small area at rest cadence.
+                    // Related to upstream #1 and PR #10, but preserve those materials' tone.
+                    let radius = ((40.0 * c).ceil() as i32 + 16).clamp(8, (most / 2).max(8));
+                    let x = (g.x.x as f32 - 8.0 * c).round() as i32;
+                    let y = (g.y.x as f32 - 8.0 * c).round() as i32;
+                    eye.look(x - radius, y - radius, radius * 2, radius * 2, false);
+                }
+            } else {
+                eye.close();
+            }
 
             // at rest and nothing new: no redraw, just sleep until the mouse moves. The timeout
             // notices the shape changing under a still mouse.
-            let resting = cursor.visible && !moving && worn == Some(costume);
+            let resting = cursor.visible
+                && !moving
+                && native.worn == desired
+                && !native.dirty
+                && (native.hidden && !gone || !native.changed() && gone);
             if resting && breath == 0.0 && swell == 0.0 {
+                if native.changed() {
+                    guard.pulse();
+                }
                 MsgWaitForMultipleObjects(0, null(), 0, 60, QS_ALLINPUT);
                 last = start.elapsed().as_secs_f64();
                 continue;
@@ -530,7 +717,8 @@ unsafe fn run() {
             if swell < 0.0005 {
                 swell = 0.0;
             }
-            fade = if gone { (fade - dt * 2.0).max(0.0) } else { (fade + dt * 9.0).min(1.0) };
+            // Switch to the normal pointer during idle video instead of hiding both.
+            fade = if gone { 0.0 } else { 1.0 };
             cursor.opacity = (fade * 255.0) as u8;
             let c = scale * g.size.x as f32;
             if clicked {
@@ -587,14 +775,9 @@ unsafe fn run() {
             });
             // If a layered-window update or its backing bitmap failed, never leave the mouse invisible.
             // Give the native pointer back and retry on a later frame, rather than hiding it without a replacement.
-            if !cursor.visible {
-                if worn.is_some() && undress() {
-                    worn = None;
-                }
-                if hidden {
-                    hidden = MagShowSystemCursor(1) == 0;
-                }
-                for w in [&mut fx_window, &mut tag_window, &mut dot_window] {
+            if !cursor.visible || !guard.healthy() {
+                _ = native.restore(guard);
+                for w in [&mut fx_window, &mut tag_window, &mut cursor, &mut dot_window] {
                     w.hide();
                 }
                 eye.close();
@@ -603,13 +786,25 @@ unsafe fn run() {
                 MsgWaitForMultipleObjects(0, null(), 0, 30, QS_ALLINPUT);
                 continue;
             }
-            // Only a successfully presented replacement may blank the desktop native cursor.
-            if worn != Some(costume) {
-                for (_, shape, id) in known {
-                    SetSystemCursor(costume.map_or_else(|| blank(), |_| picture(&mut artist, shape, material, scale, dark)), id);
+            // Only a successfully presented frame may acquire the native cursor lease.
+            let changed = native.worn != desired;
+            let safe = if gone { native.restore(guard) } else { native.dress(guard, &known, &mut artist, desired) && native.hide(guard) };
+            if !safe {
+                _ = native.restore(guard);
+                for w in [&mut fx_window, &mut tag_window, &mut cursor, &mut dot_window] {
+                    w.hide();
                 }
-                worn = Some(costume);
+                eye.close();
+                effects.clear();
+                waiting = None;
+                MsgWaitForMultipleObjects(0, null(), 0, 30, QS_ALLINPUT);
+                continue;
+            }
+            if changed {
                 menu_glass = MenuGlass::default();
+            }
+            if native.changed() {
+                guard.pulse();
             }
             // where a click lands, while the cursor is still on its way there
             let behind = (at.x as f64 - g.x.x).hypot(at.y as f64 - g.y.x) as f32 / scale;
@@ -624,10 +819,6 @@ unsafe fn run() {
             } else {
                 dot_window.hide();
             }
-            if !hidden {
-                hidden = MagShowSystemCursor(0) != 0;
-            }
-
             if resting {
                 // breathing is slow, so a few pictures a second are plenty
                 MsgWaitForMultipleObjects(0, null(), 0, 45, QS_ALLINPUT);
@@ -642,7 +833,7 @@ unsafe fn scale_at(at: POINT) -> f32 {
     unsafe {
         let (mut x, mut y) = (96, 96);
         GetDpiForMonitor(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &mut x, &mut y);
-        x as f32 / 96.0
+        x.clamp(48, 768) as f32 / 96.0
     }
 }
 
@@ -662,22 +853,31 @@ unsafe fn animations_off() -> bool {
     }
 }
 
-unsafe fn place_of(at: POINT) -> Place {
+unsafe fn place_of(root: HWND) -> Place {
     unsafe {
+        if root.is_null() {
+            return Place::Unknown;
+        }
         let mut state = 0;
         if SHQueryUserNotificationState(&mut state) == 0 && state == QUNS_RUNNING_D3D_FULL_SCREEN {
             return Place::Game;
         }
-        // GetWindowBand is undocumented; if it ever goes away we just skip this check
+        // GetWindowBand is undocumented. If it is unavailable or fails, we cannot
+        // be certain that an overlay is above the window; fall back to the native cursor.
         let user32 = GetModuleHandleW(w!("user32.dll"));
         let Some(f) = GetProcAddress(user32, c"GetWindowBand".as_ptr() as _) else {
-            return Place::Desktop;
+            return Place::Unknown;
         };
         let get_band: unsafe extern "system" fn(HWND, *mut u32) -> i32 = std::mem::transmute(f);
         let mut band = 0;
         const DESKTOP: u32 = 1;
-        let above = get_band(GetAncestor(WindowFromPoint(at), GA_ROOT), &mut band) != 0 && band > DESKTOP;
-        if above { Place::Above } else { Place::Desktop }
+        if get_band(root, &mut band) == 0 || band == 0 {
+            Place::Unknown
+        } else if band > DESKTOP {
+            Place::Above
+        } else {
+            Place::Desktop
+        }
     }
 }
 
@@ -706,6 +906,10 @@ unsafe fn icon(mut pic: Pixmap, hot: Option<(u32, u32)>) -> HICON {
         if color.is_null() {
             return null_mut();
         }
+        if bits.is_null() {
+            DeleteObject(color);
+            return null_mut();
+        }
         std::ptr::copy_nonoverlapping(pic.data().as_ptr(), bits, pic.data().len());
         // for old programs that know nothing of see-through colours: one bit for every pixel to leave alone
         let wide = (px.div_ceil(16) * 2) as usize;
@@ -715,20 +919,16 @@ unsafe fn icon(mut pic: Pixmap, hot: Option<(u32, u32)>) -> HICON {
             holes[y * wide + x / 8] |= 128 >> (x % 8);
         }
         let mask = CreateBitmap(px as i32, px as i32, 1, 1, holes.as_ptr() as _);
+        if mask.is_null() {
+            DeleteObject(color);
+            return null_mut();
+        }
         let (x, y) = hot.unwrap_or_default();
         let icon = CreateIconIndirect(&ICONINFO { fIcon: hot.is_none() as i32, xHotspot: x, yHotspot: y, hbmMask: mask, hbmColor: color });
         DeleteObject(color);
         DeleteObject(mask);
         icon
     }
-}
-
-/// A cursor with nothing on it. Some recorders draw a black and white one as a white square, so it is a
-/// colour one, with a single pixel nobody can see: Windows ignores transparency when there is only nothing.
-unsafe fn blank() -> HCURSOR {
-    let mut pic = Pixmap::new(32, 32).unwrap();
-    pic.data_mut()[3] = 1;
-    unsafe { icon(pic, Some((0, 0))) }
 }
 
 /// Glide standing still, as a normal Windows cursor.
@@ -893,6 +1093,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_native_restoration_is_never_treated_as_clean() {
+        let costume = Some((GLASS, 100, 1.0f32.to_bits(), false, false));
+        let mut native = Native { worn: costume, dirty: true, hidden: true };
+        assert!(!native.restored(false, false));
+        assert_eq!(native.worn, costume);
+        assert!(native.dirty && native.hidden);
+        assert!(!native.restored(true, false));
+        assert!(!native.hidden && native.dirty);
+        assert!(native.restored(true, true));
+        assert!(!native.changed());
+    }
 
     #[test]
     fn glass_in_a_picture_bends_what_is_behind_it() {

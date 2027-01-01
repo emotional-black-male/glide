@@ -119,7 +119,7 @@ It should show the same letters and numbers as the `sha256` next to that file on
 <summary><b>Does it show in screenshots, recordings and screen sharing?</b></summary>
 <br>
 
-It shows in recordings and screen sharing, and stays out of screenshots. If you share just one window, choose **One window** in the app window under App. People then see a still Glide cursor, because an app window is recorded without anything on top of it.
+Glide can appear in full-screen recordings and screen sharing. The normal cursor is kept as a real, nonblank system cursor for safety, so a recorder that independently draws it may also show the normal pointer. If you share just one window, choose **One window** in the app window under App. People then see a still Glide cursor, because an app window is recorded without anything on top of it.
 
 </details>
 
@@ -127,9 +127,9 @@ It shows in recordings and screen sharing, and stays out of screenshots. If you 
 <summary><b>When do I see my normal cursor?</b></summary>
 <br>
 
-In fullscreen games and over cursors made by other apps.
+In fullscreen games, over unsupported cursors made by other apps, during secure-desktop administrator prompts and other inaccessible desktops, and whenever Glide cannot safely present a replacement. Glide never draws on or attempts to access the secure desktop. A native pointer is also retained during idle video playback instead of fading both pointers to nothing.
 
-Over the Start menu, snap layouts, a taskbar that hides itself and other Windows menus, Glide keeps its look but does not glide. Windows keeps those above normal apps like Glide.
+Over the Start menu, snap layouts, a taskbar that hides itself and other Windows menus, Glide uses a still picture when it can identify a supported cursor and safely replace it. Otherwise, it leaves the native cursor. Windows keeps those menus above normal apps like Glide.
 
 </details>
 
@@ -137,7 +137,7 @@ Over the Start menu, snap layouts, a taskbar that hides itself and other Windows
 <summary><b>What if Glide crashes?</b></summary>
 <br>
 
-Your normal cursor comes back. Glide runs as two processes, and the second one is there only for that.
+Glide requires its independent cursor guard to report ready before concealing the normal pointer. The guard restores the configured Windows cursor when Glide exits or crashes, and also attempts restoration if the renderer stops sending heartbeats while it owns the cursor. If Windows temporarily rejects restoration, the guard retries. Glide does not disable UAC or change the configured cursor scheme to a blank cursor.
 
 </details>
 
