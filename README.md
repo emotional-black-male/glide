@@ -21,7 +21,7 @@ Your normal cursor jumps. Glide flows, with a soft, springy motion,<br>and your 
 
 ### Four materials
 
-Glass bends what is behind it. Badges, click effects and the focus timer always match the material you pick.
+Glass bends what is behind it. Glass clicks now send a small refracting water-drop wave, with a returning trough and a soft directional relief if no safe capture is available. Metal uses the sculpted wave; Ink, Clay and High Contrast retain their distinctive click effects. Badges and the focus timer still match the chosen material.
 
 <img src="docs/cards.png" width="100%" alt="The cursor in glass, metal, ink and clay">
 

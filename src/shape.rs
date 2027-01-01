@@ -201,15 +201,23 @@ pub struct Behind {
 
 impl Behind {
     /// Colour at a point on the screen, blended between pixels. None outside what was read.
-    fn at(&self, x: f32, y: f32) -> Option<[f32; 3]> {
+    pub(crate) fn at(&self, x: f32, y: f32) -> Option<[f32; 3]> {
         let (x, y) = (x - self.x as f32 - 0.5, y - self.y as f32 - 0.5);
-        if x < 0.0 || y < 0.0 || x >= (self.w - 1) as f32 || y >= (self.h - 1) as f32 {
+        if !x.is_finite()
+            || !y.is_finite()
+            || self.w < 2
+            || self.h < 2
+            || x < 0.0
+            || y < 0.0
+            || x >= (self.w - 1) as f32
+            || y >= (self.h - 1) as f32
+        {
             return None;
         }
         let (i, j) = (x as usize, y as usize);
         let (u, v) = (x - i as f32, y - j as f32);
-        let p = |i: usize, j: usize| self.px[j * self.w as usize + i];
-        let (a, b, c, d) = (p(i, j), p(i + 1, j), p(i, j + 1), p(i + 1, j + 1));
+        let p = |i: usize, j: usize| self.px.get(j.checked_mul(self.w as usize)?.checked_add(i)?).copied();
+        let (a, b, c, d) = (p(i, j)?, p(i + 1, j)?, p(i, j + 1)?, p(i + 1, j + 1)?);
         Some([16, 8, 0].map(|s| {
             let ch = |p: u32| (p >> s & 255) as f32;
             (ch(a) * (1.0 - u) + ch(b) * u) * (1.0 - v) + (ch(c) * (1.0 - u) + ch(d) * u) * v

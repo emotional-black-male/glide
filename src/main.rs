@@ -657,6 +657,15 @@ unsafe fn run(guard: &mut Guard) {
             if bend && let Some(r) = tag.bounds(scale, c) {
                 area = [area[0].min(r.x), area[1].min(r.y), area[2].max(r.x + r.w), area[3].max(r.y + r.h)];
             }
+            // A water pulse samples the same safe, filtered desktop as the cursor.
+            // Keep its nearby wave in that capture; distant clicks use translucent relief.
+            if bend_wanted
+                && is(settings::CLICKS)
+                && !calm
+                && let Some(r) = effects.water_bounds((at.x as f64, at.y as f64), clicked, scale, now)
+            {
+                area = [area[0].min(r.x), area[1].min(r.y), area[2].max(r.x + r.w), area[3].max(r.y + r.h)];
+            }
             let area = area.map(|v| (v / 16.0).floor() as i32 * 16);
             // no larger than the magnifier can read, around the cursor
             let most = overlay::most() - 16;
@@ -711,7 +720,7 @@ unsafe fn run(guard: &mut Guard) {
             let c = scale * g.size.x as f32;
             if clicked {
                 if is(settings::CLICKS) && !calm {
-                    effects.click(at.x as f64, at.y as f64, now);
+                    effects.click(at.x as f64, at.y as f64, now, scale);
                 }
                 if is(settings::SOUND) {
                     sense::click(material);

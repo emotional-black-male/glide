@@ -2,7 +2,7 @@
 //! All of it takes its look from the chosen material. Positions are in screen pixels.
 
 use crate::glide::{Spring, substeps};
-use crate::shape::{Behind, CLAY, CONTRAST, GLASS, INK, METAL, glass, gradient, mix, rgba, solid};
+use crate::shape::{Behind, CLAY, CONTRAST, GLASS, INK, METAL, glass, gradient, rgba, solid};
 use crate::text::Font;
 use std::f32::consts::TAU;
 use tiny_skia::*;
@@ -542,6 +542,8 @@ struct Ripple {
     t: f64,
     turn: f32,
     burst: bool,
+    // Pin the liquid wave to the click monitor DPI, even if the pointer moves away.
+    scale: f32,
 }
 
 /// The tail left while dragging, and what happens on a click.
@@ -565,16 +567,170 @@ struct Scroll {
 }
 
 const RIPPLE: f64 = 0.56;
+const WATER_TIME: f64 = 0.68;
+const WATER_RADIUS: f32 = 58.0;
+const MAX_RIPPLES: usize = 6;
+
+fn water_scale(scale: f32) -> f32 {
+    if scale.is_finite() { scale.clamp(0.5, 2.5) } else { 1.0 }
+}
+
+impl Ripple {
+    fn life(&self) -> f64 {
+        if self.burst { RIPPLE } else { WATER_TIME }
+    }
+}
+
+/// A short outward swell, then the weaker returning depression. This is a
+/// continuous height-field profile, not a pair of outlined circles.
+/// Tabulate it once per click/frame instead of evaluating exponentials per pixel.
+#[derive(Clone, Copy, Default)]
+struct Wave {
+    crest: f32,
+    trough: f32,
+    impact: f32,
+}
+
+const WAVE_STEPS: usize = 232;
+
+fn wave_front(q: f32) -> f32 {
+    3.0 + 44.0 * (1.0 - (1.0 - q.clamp(0.0, 1.0)).powf(1.4))
+}
+
+fn wave_profile(q: f32) -> [Wave; WAVE_STEPS + 1] {
+    let q = q.clamp(0.0, 1.0);
+    let front = wave_front(q);
+    let envelope = (1.0 - q).powf(1.35);
+    let launch = (0.35 + q * 10.0).min(1.0);
+    let width = 3.0 + q * 1.2;
+    std::array::from_fn(|i| {
+        let d = i as f32 * WATER_RADIUS / WAVE_STEPS as f32;
+        // Make all contributions fade to zero before the bounding edge.
+        let edge = ((WATER_RADIUS - d) / 5.0).clamp(0.0, 1.0);
+        let z = (d - front) / width;
+        Wave {
+            crest: (-z * z).exp() * envelope * launch * edge,
+            trough: (-((z + 2.1) / 1.4).powi(2)).exp() * envelope * launch * edge,
+            impact: (-(d / 3.2).powi(2)).exp() * (1.0 - q * 5.0).max(0.0).powi(2),
+        }
+    })
+}
+
+fn over(pixel: &mut PremultipliedColorU8, color: [f32; 3], opacity: f32) {
+    let a = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
+    if a == 0 {
+        return;
+    }
+    let m = 255 - a;
+    let blend = |new: f32, old: u8| ((new.clamp(0.0, 255.0).round() as u32 * a + old as u32 * m + 127) / 255) as u8;
+    let alpha = (a + (pixel.alpha() as u32 * m + 127) / 255) as u8;
+    if let Some(p) = PremultipliedColorU8::from_rgba(
+        blend(color[0], pixel.red()).min(alpha),
+        blend(color[1], pixel.green()).min(alpha),
+        blend(color[2], pixel.blue()).min(alpha),
+        alpha,
+    ) {
+        *pixel = p;
+    }
+}
+
+/// Read only the existing overlay-excluded capture. Where it is unavailable,
+/// render the same moving crest/trough as a translucent side-lit relief. Never
+/// capture the composed effect itself, or substitute unknown/black pixels.
+fn water_ripple(out: &mut PixmapMut, s: &Scene, center: (f32, f32), q: f32, scale: f32) {
+    if !(0.0..1.0).contains(&q) {
+        return;
+    }
+    let scale = water_scale(scale);
+    let radius = WATER_RADIUS * scale;
+    let (cx, cy) = center;
+    let (w, h) = (out.width() as usize, out.height() as usize);
+    let (x0, y0) = ((cx - radius).floor().max(0.0) as usize, (cy - radius).floor().max(0.0) as usize);
+    let (x1, y1) = (((cx + radius).ceil() as usize).min(w), ((cy + radius).ceil() as usize).min(h));
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let profile = wave_profile(q);
+    let pixels = out.pixels_mut();
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let dx = (x as f32 + 0.5 - cx) / scale;
+            let dy = (y as f32 + 0.5 - cy) / scale;
+            let d = dx.hypot(dy);
+            if d >= WATER_RADIUS {
+                continue;
+            }
+            let p = d * WAVE_STEPS as f32 / WATER_RADIUS;
+            let i = (p as usize).min(WAVE_STEPS - 1);
+            let t = p - i as f32;
+            let (a, b) = (profile[i], profile[i + 1]);
+            let interp = |a: f32, b: f32| a + (b - a) * t;
+            let crest = interp(a.crest, b.crest);
+            let trough = interp(a.trough, b.trough);
+            let impact = interp(a.impact, b.impact);
+            if crest + trough + impact < 0.014 {
+                continue;
+            }
+            let dir = (dx / d.max(0.8), dy / d.max(0.8));
+            let pixel = &mut pixels[y * w + x];
+            // Bend toward the passing swell and back in its wake (the same optical
+            // behavior as a water-drop wave). No new capture or network activity.
+            let bend = scale * (6.8 * crest - 3.0 * trough);
+            if let Some(behind) = s.behind {
+                let at = (s.corner.0 + x as f32 + 0.5, s.corner.1 + y as f32 + 0.5);
+                if behind.at(at.0, at.1).is_some()
+                    && let Some(color) = behind.at(at.0 - dir.0 * bend, at.1 - dir.1 * bend)
+                {
+                    over(pixel, color, (0.95 * crest + 0.7 * trough).min(0.92));
+                }
+            }
+            // The light and shadow follow opposite sides of the displaced
+            // surface, so even a perfectly flat background has a liquid relief.
+            let light = (-dir.0 * 0.62 - dir.1 * 0.78) * (crest * 0.46 - trough * 0.33);
+            let spec = light + crest * 0.065 + impact * 0.34;
+            if spec >= 0.0 {
+                over(pixel, [246.0, 252.0, 255.0], spec);
+            } else {
+                over(pixel, [9.0, 19.0, 27.0], -spec);
+            }
+        }
+    }
+}
 const TRAIL: f64 = 0.3;
 
 impl Effects {
-    pub fn click(&mut self, x: f64, y: f64, now: f64) {
-        // no randomness needed: the clock turns each splash differently
-        self.ripples.push(Ripple { x, y, t: now, turn: (now * 7.3 % 6.0) as f32, burst: false });
+    pub fn click(&mut self, x: f64, y: f64, now: f64, scale: f32) {
+        if !x.is_finite() || !y.is_finite() || !now.is_finite() {
+            return;
+        }
+        let scale = water_scale(scale);
+        // A single overlay must not balloon across monitors when clicking rapidly.
+        // Retain nearby waves only, and bound the number of concurrent pulses.
+        self.ripples.retain(|r| now - r.t < r.life() && (r.x - x).hypot(r.y - y) < (240.0 * scale) as f64);
+        if self.ripples.len() >= MAX_RIPPLES {
+            self.ripples.remove(0);
+        }
+        self.ripples.push(Ripple { x, y, t: now, turn: (now * 7.3 % 6.0) as f32, burst: false, scale });
+    }
+
+    /// Small extra capture only when a nearby click can use the glass optics.
+    /// A far-away wave fades with relief instead of requesting a large desktop.
+    pub fn water_bounds(&self, at: (f64, f64), clicked: bool, scale: f32, now: f64) -> Option<Rect> {
+        let scale = water_scale(scale);
+        let nearby = self
+            .ripples
+            .iter()
+            .filter(|r| !r.burst && now - r.t < r.life() && (r.x - at.0).hypot(r.y - at.1) <= (96.0 * scale) as f64)
+            .map(|r| (r.x as f32, r.y as f32, (WATER_RADIUS + 8.0) * r.scale));
+        let fresh = clicked.then_some((at.0 as f32, at.1 as f32, (WATER_RADIUS + 8.0) * scale));
+        around(nearby.chain(fresh))
     }
 
     pub fn burst(&mut self, at: (f64, f64), now: f64) {
-        self.ripples.push(Ripple { x: at.0, y: at.1, t: now, turn: 0.2, burst: true });
+        if self.ripples.len() >= MAX_RIPPLES {
+            self.ripples.remove(0);
+        }
+        self.ripples.push(Ripple { x: at.0, y: at.1, t: now, turn: 0.2, burst: true, scale: 1.0 });
     }
 
     pub fn drag(&mut self, x: f64, y: f64, now: f64) {
@@ -591,7 +747,7 @@ impl Effects {
     /// `beside` is where the scroll tube belongs right now.
     pub fn step(&mut self, now: f64, dt: f64, beside: (f64, f64)) {
         self.trail.retain(|p| now - p.2 < TRAIL);
-        self.ripples.retain(|r| now - r.t < RIPPLE);
+        self.ripples.retain(|r| now - r.t < r.life());
         let s = &mut self.scroll;
         (s.x, s.y) = beside;
         s.hold -= dt;
@@ -616,7 +772,7 @@ impl Effects {
     }
 
     pub fn bounds(&self, u: f32) -> Option<Rect> {
-        let r = self.ripples.iter().map(|r| (r.x as f32, r.y as f32, 60.0 * u));
+        let r = self.ripples.iter().map(|r| (r.x as f32, r.y as f32, 60.0 * u.max(r.scale)));
         let t = self.trail.iter().map(|p| (p.0 as f32, p.1 as f32, 8.0 * u));
         let s = self.scrolling().then_some((self.scroll.x as f32, self.scroll.y as f32, 30.0 * u));
         around(r.chain(t).chain(s)).filter(|_| self.active())
@@ -665,7 +821,7 @@ impl Effects {
         }
         self.draw_scroll(out, &k, s);
         for r in &self.ripples {
-            let q = ((now - r.t) / RIPPLE).clamp(0.0, 1.0) as f32;
+            let q = ((now - r.t) / r.life()).clamp(0.0, 1.0) as f32;
             let (e, f) = (1.0 - (1.0 - q).powi(3), 1.0 - q);
             let (x, y) = at(r.x, r.y);
             let spray = |out: &mut PixmapMut, n: usize, gap: f32, near: usize, spread: usize, size: f32, c: Color| {
@@ -682,10 +838,7 @@ impl Effects {
                     ring(out, x, y, r, 5.0 * f * u, k.badge[0]);
                     ring(out, x, y, r, 2.0 * f * u, k.text);
                 }
-                (_, METAL) => {
-                    ring(out, x, y, (5.0 + 30.0 * e) * u, u, faded(k.accent, f));
-                    ring(out, x, y, (3.0 + 17.0 * e) * u, u, faded(k.accent, f * 0.7));
-                }
+                (_, METAL) => water_ripple(out, s, (x, y), q, r.scale),
                 (_, INK) => spray(out, 7, 0.9, 14, 17, 2.0, k.accent),
                 (_, CLAY) => {
                     for i in 0..6 {
@@ -693,18 +846,7 @@ impl Effects {
                         disc(out, x + a.cos() * d, y + a.sin() * d, (3.0 + 6.0 * e) * u, faded(hex(0xF7A68C, 1.0), 0.55 * f));
                     }
                 }
-                _ => {
-                    // a soft ripple, light with a darker line beside it so it shows on anything
-                    ring(
-                        out,
-                        x,
-                        y,
-                        (6.0 + 26.0 * e) * u,
-                        (2.4 * f + 0.4) * u,
-                        faded(mix(k.accent, rgba(255, 255, 255, 1.0), 0.35), 0.8 * f),
-                    );
-                    ring(out, x, y, (3.0 + 15.0 * e) * u, (1.2 * f + 0.2) * u, faded(k.accent, 0.4 * f));
-                }
+                _ => water_ripple(out, s, (x, y), q, r.scale),
             }
         }
     }
@@ -716,6 +858,96 @@ mod tests {
 
     fn scene(material: usize, tone: f32, corner: (f32, f32)) -> Scene<'static> {
         Scene { material, tone, u: 1.0, c: 1.0, behind: None, corner }
+    }
+
+    fn test_backdrop(dark: bool) -> Behind {
+        let px = (0..128 * 128)
+            .map(|i| {
+                let (x, y) = (i % 128, i / 128);
+                let stripe = x % 19 < 4 || y % 23 < 3;
+                match (dark, stripe) {
+                    (true, true) => 0x8297a8,
+                    (true, false) => 0x142532,
+                    (false, true) => 0x768c9d,
+                    (false, false) => 0xf2f4f7,
+                }
+            })
+            .collect();
+        Behind { x: 0, y: 0, w: 128, h: 128, px }
+    }
+
+    #[test]
+    fn water_wave_travels_and_dies_without_a_hard_edge() {
+        assert!(wave_front(0.1) < wave_front(0.5) && wave_front(0.5) < wave_front(0.9));
+        for scale in [0.5, 1.0, 2.5, 8.0] {
+            for q in [0.0, 0.1, 0.35, 0.62, 0.9, 0.99, 1.0] {
+                let mut p = Pixmap::new(304, 304).unwrap();
+                let s = scene(GLASS, 0.0, (0.0, 0.0));
+                water_ripple(&mut p.as_mut(), &s, (152.0, 152.0), q, scale);
+                let max = p.pixels().iter().map(|p| p.alpha()).max().unwrap();
+                if q == 1.0 {
+                    assert_eq!(max, 0);
+                } else if q < 0.75 {
+                    assert!(max > 0);
+                }
+                for (i, px) in p.pixels().iter().enumerate() {
+                    let x = i % 304;
+                    let y = i / 304;
+                    if ((x as f32 + 0.5 - 152.0).hypot(y as f32 + 0.5 - 152.0)) >= WATER_RADIUS * water_scale(scale) {
+                        assert_eq!(px.alpha(), 0, "wave escaped its field");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn water_wave_bends_the_screen_and_handles_missing_capture() {
+        let mut sheet = Pixmap::new(128 * 5, 128 * 2).unwrap();
+        for (row, dark) in [false, true].into_iter().enumerate() {
+            let b = test_backdrop(dark);
+            let empty = Behind { x: 0, y: 0, w: 128, h: 128, px: vec![] };
+            let mut plain = Pixmap::new(128, 128).unwrap();
+            let mut failed = plain.clone();
+            let mut real = plain.clone();
+            let mut s = scene(GLASS, dark as u8 as f32, (0.0, 0.0));
+            water_ripple(&mut plain.as_mut(), &s, (64.0, 64.0), 0.38, 1.0);
+            s.behind = Some(&empty);
+            water_ripple(&mut failed.as_mut(), &s, (64.0, 64.0), 0.38, 1.0);
+            assert_eq!(plain.data(), failed.data(), "incomplete capture must render the safe fallback");
+            s.behind = Some(&b);
+            water_ripple(&mut real.as_mut(), &s, (64.0, 64.0), 0.38, 1.0);
+            assert_ne!(real.data(), plain.data(), "valid capture must contribute refracted color");
+            // A point within the wave samples the displaced color, not a flat stroke.
+            let front = 64.0 + wave_front(0.38);
+            assert!(real.pixel(front.floor() as u32, 64).unwrap().alpha() > plain.pixel(front.floor() as u32, 64).unwrap().alpha());
+            for (col, q) in [0.04, 0.22, 0.46, 0.7, 0.9].into_iter().enumerate() {
+                let mut p = Pixmap::new(128, 128).unwrap();
+                for (i, c) in b.px.iter().enumerate() {
+                    p.pixels_mut()[i] = PremultipliedColorU8::from_rgba((c >> 16) as u8, (c >> 8) as u8, *c as u8, 255).unwrap();
+                }
+                water_ripple(&mut p.as_mut(), &s, (64.0, 64.0), q, 1.0);
+                sheet.draw_pixmap((col * 128) as i32, (row * 128) as i32, p.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+            }
+        }
+        sheet.save_png(concat!(env!("CARGO_MANIFEST_DIR"), "/target/water-ripple.png")).unwrap();
+    }
+
+    #[test]
+    fn rapid_and_distant_clicks_keep_capture_bounded() {
+        let mut fx = Effects::default();
+        for i in 0..100 {
+            fx.click(100.0 + i as f64 / 4.0, 100.0, i as f64 / 1000.0, 1.0);
+        }
+        assert_eq!(fx.ripples.len(), MAX_RIPPLES);
+        assert!(fx.water_bounds((110.0, 100.0), false, 1.0, 0.1).unwrap().w < 180.0);
+        assert!(fx.water_bounds((5000.0, 5000.0), false, 1.0, 0.1).is_none());
+        let new = fx.water_bounds((5000.0, 5000.0), true, 8.0, 0.1).unwrap();
+        assert!(new.w < 335.0);
+        fx.click(5000.0, 5000.0, 0.11, 8.0);
+        assert_eq!(fx.ripples.len(), 1);
+        fx.step(1.0, 0.016, (5000.0, 5000.0));
+        assert!(!fx.active());
     }
 
     /// Nothing may be drawn outside the area it says it covers, at any moment of its animation.
@@ -738,7 +970,7 @@ mod tests {
                     fx.step(n as f64 * 0.016, 0.016, (300.0, 50.0));
                 }
                 let now = steps as f64 * 0.016;
-                fx.click(60.0, 60.0, now - 0.18);
+                fx.click(60.0, 60.0, now - 0.18, 1.0);
                 let r = [tag.bounds(1.0, 1.0).unwrap(), fx.bounds(1.0).unwrap()];
                 let mut back = Pixmap::new(330, 150).unwrap();
                 back.fill(if dark { hex(0x4F0C2F, 1.0) } else { hex(0xFFF6F2, 1.0) });

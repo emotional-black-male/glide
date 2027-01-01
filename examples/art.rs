@@ -221,7 +221,7 @@ fn film() {
             let feel = feel(1, material, true, 1.0);
             g.step(&Input { x: at.0, y: at.1, clicked, held, shape: look, scale: scale as f64, calm: false, size, dark }, &feel, dt);
             if clicked {
-                effects.click(at.0, at.1, now);
+                effects.click(at.0, at.1, now, scale);
             }
             if n == 3 && t > go && t < go + 0.6 && tick % 7 == 0 {
                 effects.scroll(-120);
